@@ -1801,15 +1801,14 @@ class ReviewFollowupTriggerService:
         if not dry_bulb or not wet_bulb:
             emit_log(f"[交接班][H楼附件] 共享室外温度不完整，缺失项按空白继续同步 batch={batch_key}")
 
-        selection: Dict[str, Any] = {}
         try:
             selection = self._station_h_review_selection_service.resolve_selection(
                 duty_date=duty_date,
                 duty_shift=duty_shift,
             )
         except Exception as exc:  # noqa: BLE001
-            emit_log(f"[交接班][H楼附件] 审核页保存值读取失败，将使用排班兜底: {exc}")
-            selection = {}
+            return {"ok": False, "status": "failed", "reason": "review_selection_failed",
+                    "error": f"H楼审核数据读取失败，未生成附件（{batch_key}）: {exc}"}
         try:
             operating_readings = self._station_h_review_selection_service.resolve_operating_readings(duty_date, duty_shift)
         except Exception as exc:  # noqa: BLE001
@@ -1893,11 +1892,8 @@ class ReviewFollowupTriggerService:
             "H15": current_first,
             "H16": current_second,
         }
-        # 「三、注意事项交接」执行人(H40:H42)自动填**当班人员第一个**；
-        # 页脚「工具及物品交接清点·清点确认人（接班）」(H45:H48)仍为接班人员第一个。
-        for cell in ("H40", "H41", "H42"):
-            cells[cell] = current_first
-        for cell in ("H45", "H46", "H47", "H48"):
+        # 注意事项默认执行人和页脚清点确认人均取首位接班人员。
+        for cell in ("H40", "H41", "H42", "H45", "H46", "H47", "H48"):
             cells[cell] = next_first
         if not independent:
             try:
@@ -1924,8 +1920,8 @@ class ReviewFollowupTriggerService:
         try:
             section_rows = build_station_h_section_rows(selection.get("sections", {}), training_rows)
         except Exception as exc:  # noqa: BLE001
-            emit_log(f"[交接班][H楼附件] 分类逐行数据整理失败，回退固定行写入: {exc}")
-            section_rows = None
+            return {"ok": False, "status": "failed", "reason": "section_rows_failed",
+                    "error": f"H楼审核分类整理失败，未生成附件（{batch_key}）: {exc}"}
         # 云表（在线表格）兼容路径：仍按模板固定行写扁平单元格（培训多条沿用换行合并到行31）。
         if not isinstance(getattr(self, "_cloud_sheet_sync_service", None), HandoverAttachmentDeliveryService):
             if training_rows:
@@ -1939,7 +1935,7 @@ class ReviewFollowupTriggerService:
             except Exception as exc:  # noqa: BLE001
                 emit_log(f"[交接班][H楼附件] 业务分类数据映射失败，已跳过分类写入: {exc}")
         return {"ok": True, "cells": cells, "selection": selection,
-                "section_rows": section_rows, "attention_executor": current_first,
+                "section_rows": section_rows, "attention_executor": next_first,
                 "warning": cabinet_result.get("error", "") if independent and not cabinet_result.get("ok") else ""}
 
     def _persist_station_h_sync_result(self, *, batch_key: str, sync_result: Dict[str, Any]) -> None:
@@ -2040,7 +2036,7 @@ class ReviewFollowupTriggerService:
             section_rows = None
             attention_executor = ""
             if isinstance(self._cloud_sheet_sync_service, HandoverAttachmentDeliveryService):
-                # 附件路径：分类（含培训）按记录逐行渲染，执行人兜底=当班第一个；不再写「分类续表」。
+                # 附件分类逐行渲染，有事项且未指定执行人时取首位接班人员。
                 section_rows = cell_result.get("section_rows")
                 attention_executor = str(cell_result.get("attention_executor", "") or "")
             station_result = self._cloud_sheet_sync_service.sync_station_h_sheet(

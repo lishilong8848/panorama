@@ -3,8 +3,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 from app.bootstrap import app_factory
+from app.modules.feishu.service import feishu_token_manager as auth
 from app.modules.report_pipeline.api import routes
 from app.worker import task_handlers
 
@@ -122,6 +124,37 @@ def test_scheduled_worker_uploads_generated_file_and_requested_month(monkeypatch
     assert uploaded["report_name"] == "月度超功率统计表"
     assert result["bitable_upload"]["record_id"] == "stats-record"
     notify.send_failure.assert_not_called()
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_monthly_report_never_replays_upload_while_retrying_token(monkeypatch, recovers):
+    result = {"status": "ok", "output_file": "stats.xlsx"}
+    generator, _, uploader, notify = _mock_report_worker(monkeypatch, result)
+    response = Mock()
+    response.json.return_value = {"code": 0, "tenant_access_token": "fake-token"}
+    reset = requests.ConnectionError("Connection aborted.", ConnectionResetError(10054, "test reset"))
+    post = Mock(side_effect=[reset, response] if recovers else [reset, reset, reset])
+    monkeypatch.setattr(auth.requests, "post", post)
+    monkeypatch.setattr(auth.time, "sleep", lambda _: None)
+
+    def fetch_source(**_):
+        auth.FeishuTokenManager._fetch_token(app_id="test-app", app_secret="test-secret", timeout=30)
+        return result
+
+    generator.run.side_effect = fetch_source
+    payload = {"year": "2026", "month": 11, "upload_to_bitable": True}
+    if recovers:
+        task_handlers.handle_monthly_power_alert_report({}, payload, lambda _: None)
+        uploader.upload_report.assert_called_once()
+        notify.send_failure.assert_not_called()
+        assert post.call_count == 2
+    else:
+        with pytest.raises(RuntimeError, match="10054"):
+            task_handlers.handle_monthly_power_alert_report({}, payload, lambda _: None)
+        uploader.upload_report.assert_not_called()
+        notify.send_failure.assert_called_once()
+        assert post.call_count == 3
+    generator.run.assert_called_once()
 
 
 @pytest.mark.parametrize("payload, generated", [

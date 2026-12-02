@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 import requests
+from urllib3.exceptions import MaxRetryError, ProtocolError
 
 from app.modules.feishu.service import feishu_token_manager as module
 from app.modules.feishu.service.bitable_target_resolver import BitableTargetResolver
@@ -24,6 +25,51 @@ def test_token_retries_timeout_once_and_caches_success(monkeypatch, timeout_type
     assert manager.get_token(**auth) == manager.get_token(**auth) == "fake-token"
     assert [call.kwargs["timeout"] for call in post.call_args_list] == [30, 5]
     sleep.assert_called_once_with(1)
+
+
+def _wrapped_reset():
+    return requests.ConnectionError(ProtocolError("Connection aborted.", ConnectionResetError(10054, "test reset")))
+
+
+@pytest.mark.parametrize("errors", [
+    [_wrapped_reset()],
+    [ConnectionResetError(10054, "test reset"), _wrapped_reset()],
+    [requests.ConnectionError(MaxRetryError(None, "/token", reason=_wrapped_reset()))],
+])
+def test_token_recovers_from_wrapped_connection_reset(monkeypatch, errors):
+    response = Mock()
+    response.json.return_value = {"code": 0, "tenant_access_token": "fake-token"}
+    post = Mock(side_effect=[*errors, response])
+    sleep = Mock()
+    monkeypatch.setattr(module.requests, "post", post)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    manager = module.FeishuTokenManager()
+    auth = {"app_id": "test-app", "app_secret": "test-secret", "timeout": 30}
+    assert manager.get_token(**auth) == manager.get_token(**auth) == "fake-token"
+    assert [call.kwargs["timeout"] for call in post.call_args_list] == [30, *([5] * len(errors))]
+    assert [call.args[0] for call in sleep.call_args_list] == list(range(1, len(errors) + 1))
+
+
+def test_token_gives_up_after_bounded_connection_resets(monkeypatch):
+    post = Mock(side_effect=[_wrapped_reset() for _ in range(3)])
+    monkeypatch.setattr(module.requests, "post", post)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="10054"):
+        module.FeishuTokenManager._fetch_token(app_id="test-app", app_secret="test-secret", timeout=2)
+    assert [call.kwargs["timeout"] for call in post.call_args_list] == [2, 2, 2]
+
+
+@pytest.mark.parametrize("error", [
+    requests.ConnectionError("unverified string mentioning 10054"),
+    requests.exceptions.SSLError(_wrapped_reset()),
+    requests.exceptions.ProxyError(_wrapped_reset()),
+])
+def test_token_does_not_retry_other_connection_failures(monkeypatch, error):
+    post = Mock(side_effect=error)
+    monkeypatch.setattr(module.requests, "post", post)
+    with pytest.raises(RuntimeError, match="飞书获取 token 失败"):
+        module.FeishuTokenManager._fetch_token(app_id="test-app", app_secret="test-secret", timeout=30)
+    post.assert_called_once()
 
 
 def test_auth_rejection_is_not_retried(monkeypatch):

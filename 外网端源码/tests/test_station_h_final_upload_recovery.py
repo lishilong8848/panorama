@@ -189,6 +189,32 @@ def test_missing_shared_temperature_does_not_block_h_body(monkeypatch, temperatu
     assert result["cells"]["G6"] == ("0" if temperature else "")
 
 
+def test_review_read_failure_preserves_workbook_and_skips_upload(tmp_path):
+    service = service_with_state()
+    del service._build_station_h_cell_values
+    service._station_h_cabinet_totals = lambda _: {"ok": True}
+    service._review_service.get_outdoor_temperature_state = lambda **_: {}
+    service._station_h_review_selection_service = SimpleNamespace(
+        resolve_selection=Mock(side_effect=OSError("simulated read failure")),
+    )
+    for independent in (True, False):
+        result = service._attach_station_h_sync_result(
+            batch_key=BATCH, sessions=[], cloud_result={"status": "ok", "spreadsheet_token": TOKEN},
+            emit_log=lambda _: None, independent=independent,
+        )["station_h_sync"]
+        assert result["status"] == "failed"
+        assert result["reason"] == "review_selection_failed"
+        assert "simulated read failure" in result["error"]
+    service._cloud_sheet_sync_service.sync_station_h_sheet.assert_not_called()
+    service._review_service.build_batch_key = lambda *_: BATCH
+    service._list_batch_sessions_resilient = lambda *_, **__: []
+    output = tmp_path / "H_handover.xlsx"
+    output.write_bytes(b"previous artifact")
+    with pytest.raises(RuntimeError, match="审核数据读取失败"):
+        service.build_station_h_handover_log_workbook(duty_date="2026-10-06", duty_shift="day", output_path=output)
+    assert output.read_bytes() == b"previous artifact"
+
+
 def test_generation_and_final_confirm_share_batch_lock_and_upload_once():
     service = service_with_state()
     calls = []

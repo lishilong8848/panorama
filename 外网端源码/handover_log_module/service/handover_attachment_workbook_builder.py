@@ -243,7 +243,7 @@ def _render_station_h_sections(
     * ``section_rows`` 里出现的分类＝已保存，渲染其全部记录（ desired=max(1,记录数) ），
       记录数多于模板行则插行、少于则删行；未出现的分类保留模板默认，不插不删。
     * 培训管理同样按记录逐行渲染（不再挤进行31一个单元格）。
-    * 「三、注意事项交接」执行人（H 列）为空时自动填 ``attention_executor``（当班人员第一个）。
+    * 空分类保留一行斜杠；有注意事项时，执行人（H 列）默认取首位接班人员。
     * 每条记录行首列 A 写序号（1..N）。
     """
     from handover_log_module.repository.section_writer import (
@@ -273,6 +273,8 @@ def _render_station_h_sections(
         baseline = end_row - start_row + 1
         if spec["name"] in rows_in:
             records = [rec for rec in rows_in[spec["name"]] if isinstance(rec, dict)]
+            if not any(value is not None and str(value).strip() for rec in records for value in rec.values()):
+                records = [{col["key"]: "/" for col in spec["columns"]}]
             desired = max(1, len(records))
         else:
             records = None
@@ -310,7 +312,7 @@ def _render_station_h_sections(
                 for row in range(final_start, final_start + entry["desired"]):
                     coord = f"{STATION_H_ATTENTION_EXECUTOR_COLUMN}{row}"
                     existing = str(worksheet[coord].value or "").strip()
-                    if not existing:
+                    if not existing and str(worksheet[f"B{row}"].value or "").strip() not in ("", "/"):
                         _write_cell(worksheet, coord, str(attention_executor).strip())
             continue
         executor = str(attention_executor or "").strip()
@@ -322,7 +324,8 @@ def _render_station_h_sections(
                 key = column["key"]
                 value = record.get(key, "")
                 value = "" if value is None else str(value)
-                if is_attention and key == STATION_H_ATTENTION_EXECUTOR_COLUMN and not value.strip() and executor:
+                if (is_attention and key == STATION_H_ATTENTION_EXECUTOR_COLUMN and not value.strip()
+                        and str(record.get("B") or "").strip() not in ("", "/")):
                     value = executor
                 _write_cell(worksheet, f"{key}{row}", value)
     return total_delta, first_title_row, footer_start_row
@@ -342,7 +345,7 @@ def build_station_h_workbook(
     ``cell_values`` 为扁平绝对单元格字典（头部固定区 + 页脚区）。当提供 ``section_rows``
     时，各业务分类（含培训管理、注意事项）按记录数在主表**逐行渲染**（新增一条即新增一行），
     其后所有页脚锚点与打印区域自动顺延；``cell_values`` 中落在分类区的坐标被忽略（以
-    ``section_rows`` 为准）。``attention_executor`` 为注意事项执行人自动填充值（当班人员第一个）。
+    ``section_rows`` 为准）。``attention_executor`` 为注意事项执行人自动填充值（接班人员第一个）。
     ``image_path`` 为独立值班关注点图片，插入 ``J2``。失败时旧目标文件保持不变。
     """
     template = _resolve_template_path(template_path)

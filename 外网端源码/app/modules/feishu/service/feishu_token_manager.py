@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import threading
 import time
 from dataclasses import dataclass
@@ -20,6 +21,26 @@ class FeishuTokenTimeout(RuntimeError):
 
 class FeishuTokenConnectTimeout(FeishuTokenTimeout):
     """The token endpoint could not be reached after its short retry."""
+
+
+def _is_connection_reset(exc: BaseException) -> bool:
+    pending = [exc]
+    seen = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen or isinstance(error, (requests.exceptions.SSLError, requests.exceptions.ProxyError)):
+            continue
+        seen.add(id(error))
+        if isinstance(error, ConnectionResetError) or (
+            isinstance(error, OSError)
+            and (error.errno in {errno.ECONNRESET, 10054} or getattr(error, "winerror", None) == 10054)
+        ):
+            return True
+        pending.extend(
+            nested for nested in (*error.args, error.__cause__, error.__context__, getattr(error, "reason", None))
+            if isinstance(nested, BaseException)
+        )
+    return False
 
 
 @dataclass
@@ -94,19 +115,23 @@ class FeishuTokenManager:
     def _fetch_token(*, app_id: str, app_secret: str, timeout: int) -> str:
         request_timeout = max(1, int(timeout or 30))
         try:
-            for attempt, attempt_timeout in enumerate((request_timeout, min(request_timeout, 5))):
+            for attempt in range(3):
                 try:
                     response = requests.post(
                         AUTH_URL,
                         json={"app_id": app_id, "app_secret": app_secret},
                         headers={"Content-Type": "application/json; charset=utf-8", "Connection": "close"},
-                        timeout=attempt_timeout,
+                        timeout=request_timeout if attempt == 0 else min(request_timeout, 5),
                     )
                     break
                 except (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout):
                     if attempt:
                         raise
                     time.sleep(1)
+                except OSError as exc:
+                    if attempt == 2 or not _is_connection_reset(exc):
+                        raise
+                    time.sleep(attempt + 1)
             response.raise_for_status()
             payload: Dict[str, Any] = response.json()
         except requests.exceptions.ConnectTimeout as exc:

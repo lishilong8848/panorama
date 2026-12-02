@@ -174,3 +174,5 @@ def test_station_h_roster_fallback_is_forwarded_to_duty_focus(monkeypatch):
 
     assert result["selection"]["current_people"] == ["张三", "王五"]
     assert result["selection"]["next_people"] == ["李四", "赵六"]
+    assert result["attention_executor"] == result["cells"]["H40"] == "李四"
+    assert result["cells"]["H15"] == "张三"

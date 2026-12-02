@@ -3,7 +3,7 @@
 附件（xlsx）交付时各分类（含培训管理）按记录数在主表**逐行渲染**（新增一条即新增一行，
 超出模板行则插行、少于则删行），页脚与打印区自动顺延，不再写“分类续表”第二张表；
 未保存的分类保留模板默认（``/`` 占位、注意事项常备文本）。“三、注意事项交接”执行人
-为空时自动填当班人员第一个。云表（在线表格）兼容路径仍按模板固定行写扁平单元格。
+为空时自动填首位接班人员。云表（在线表格）兼容路径仍按模板固定行写扁平单元格。
 """
 from __future__ import annotations
 
@@ -222,12 +222,13 @@ def test_section_cells_land_in_generated_workbook(tmp_path):
         assert ws["H19"].value == "张三"
         assert ws["A20"].value == 2           # 第 2 条记录 = 主表新增一行
         assert ws["B20"].value == "二级"
+        assert ws["C20"].value is None
         assert ws["H20"].value == "王五"
         assert ws["D20"].alignment.wrap_text
         # 园区施工管理因上方新事件插了 1 行，整体顺延到行 29
         assert ws["B29"].value == "施工方A"
         assert ws["H29"].value == "李四"
-        # 未填写的注意事项分类保留模板常备文本，执行人自动填当班第一个（赵六），整体顺延 +1 到行 41-43
+        # 未填写的注意事项分类保留模板常备文本，执行人自动填接班第一个（赵六），整体顺延 +1 到行 41-43
         assert ws["B41"].value not in (None, "")
         assert ws["H41"].value == "赵六"
         assert ws["H42"].value == "赵六"
@@ -238,6 +239,31 @@ def test_section_cells_land_in_generated_workbook(tmp_path):
         assert str(ws.print_area).endswith("$H$51")
     finally:
         workbook.close()
+
+
+def test_empty_sections_render_one_slash_row(tmp_path):
+    import openpyxl
+    from handover_log_module.service.handover_attachment_workbook_builder import build_station_h_workbook, default_station_h_template_path
+    from handover_log_module.service.station_h_section_schema import station_h_build_section_specs
+
+    specs = station_h_build_section_specs()
+    rows = {spec["name"]: [{}, {"B": "  "}] for spec in specs}
+    rows["演练管理"] = []
+    output = build_station_h_workbook(default_station_h_template_path(), tmp_path / "empty.xlsx", {},
+                                      section_rows=rows, attention_executor="接班甲")
+    wb = openpyxl.load_workbook(output)
+    try:
+        ws = wb["H楼"]
+        offset = 0
+        for spec in specs:
+            row = spec["rows"][0] + offset
+            assert ws[f"A{row}"].value == 1
+            for column in spec["columns"]:
+                assert ws[f"{column['key']}{row}"].value == "/", spec["name"]
+            assert ws[f"A{row + 1}"].value != 2
+            offset += 1 - len(spec["rows"])
+    finally:
+        wb.close()
 
 
 def test_training_records_render_one_row_each(tmp_path):
@@ -255,9 +281,15 @@ def test_training_records_render_one_row_each(tmp_path):
         {"row_id": "training:1", "cells": {"B": "消防培训", "D": "14:00", "E": "实操", "F": "王五", "G": "全员"}},
         {"row_id": "training:2", "cells": {"B": "安全培训", "D": "15:00", "E": "理论", "F": "赵六", "G": "A组"}},
     ]
-    section_rows = build_station_h_section_rows({}, training_rows)
+    section_rows = build_station_h_section_rows({"三、注意事项交接": [
+        {"cells": {"B": "检查水表"}},
+        {"cells": {"B": "核对读数", "H": "指定人员"}},
+        {"cells": {"B": "  "}},
+        {"cells": {"B": "/"}},
+    ]}, training_rows)
     out = tmp_path / "H_training.xlsx"
-    build_station_h_workbook(template, out, {"B2": "2026年11月10日"}, section_rows=section_rows)
+    build_station_h_workbook(template, out, {"B2": "2026年11月10日"}, section_rows=section_rows,
+                             attention_executor="接班甲")
     workbook = openpyxl.load_workbook(str(out), data_only=False)
     try:
         ws = workbook["H楼"] if "H楼" in workbook.sheetnames else workbook.worksheets[0]
@@ -268,6 +300,9 @@ def test_training_records_render_one_row_each(tmp_path):
         assert ws["A32"].value == 2
         assert ws["B32"].value == "安全培训"
         assert ws["F32"].value == "赵六"
+        assert (ws["H41"].value, ws["H42"].value) == ("接班甲", "指定人员")
+        assert ws["H43"].value is None
+        assert ws["H44"].value is None
         # 单元格内不含换行拼接（不再挤一行）
         assert "\n" not in str(ws["B31"].value or "")
         assert "分类续表" not in workbook.sheetnames
@@ -299,7 +334,7 @@ def test_build_station_h_handover_log_workbook_renders_sections(tmp_path, monkey
             ],
             "培训管理": [{"B": "消防培训", "D": "14:00", "E": "实操", "F": "王五", "G": "全员"}],
         },
-        "attention_executor": "值班甲",
+        "attention_executor": "接班甲",
     }
     monkeypatch.setattr(service, "_build_station_h_cell_values", lambda **_kw: cell_result, raising=False)
     service._cloud_sheet_sync_service = SimpleNamespace()  # 非附件交付服务 → 用默认模板路径
@@ -320,9 +355,9 @@ def test_build_station_h_handover_log_workbook_renders_sections(tmp_path, monkey
         assert ws["D20"].value == "告警"
         # 培训 1 条，因新事件插 1 行顺延到行 32
         assert ws["B32"].value == "消防培训"
-        # 注意事项未保存：保留模板默认文本，执行人自动填当班第一个（值班甲），顺延 +1 到行 41
+        # 注意事项未保存：保留模板默认文本，执行人自动填首位接班人员，顺延 +1 到行 41
         assert ws["B41"].value not in (None, "")
-        assert ws["H41"].value == "值班甲"
+        assert ws["H41"].value == "接班甲"
         # 页脚「清点确认人（接班）」顺延 +1 到行 46，仍为接班甲
         assert ws["H46"].value == "接班甲"
         # 打印预设烘焙进工作簿，打印区随插行覆盖到页脚

@@ -55,6 +55,15 @@ mountHandoverReviewApp(Vue);
 assert.ok(page, "H 组件 setup 应返回 bindings");
 assert.deepEqual(page.state.value.section_schema, []);
 assert.deepEqual(page.form.value.sections, {});
+page.form.value.current_people_text = "当班甲";
+assert.equal(page.defaultAttentionExecutor.value, "");
+page.form.value.next_people_text = "接班甲、接班乙";
+assert.equal(page.defaultAttentionExecutor.value, "接班甲");
+assert.equal(page.hasAttentionDescription({ cells: { B: "检查水表" } }), true);
+for (const B of [undefined, "  ", " / "]) {
+  assert.equal(page.hasAttentionDescription({ cells: { B } }), false);
+}
+page.form.value.current_people_text = page.form.value.next_people_text = "";
 
 // 2) 模板确实包含分类填写区（渲染 state.section_schema + form.sections，嵌套 v-model）。
 const source = readFileSync(APP_URL, "utf8");

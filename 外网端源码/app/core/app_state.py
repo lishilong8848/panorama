@@ -278,7 +278,7 @@ class AppStateRepository:
                 (namespace_text, key_text, _json_dumps(payload if isinstance(payload, dict) else {}), now),
             )
 
-    def get_runtime_kv(self, namespace: str, key: str) -> Dict[str, Any] | None:
+    def get_runtime_kv(self, namespace: str, key: str, *, strict_json: bool = False) -> Dict[str, Any] | None:
         self.ensure_ready()
         namespace_text = str(namespace or "").strip()
         key_text = str(key or "").strip()
@@ -296,9 +296,13 @@ class AppStateRepository:
         if not row:
             return None
         try:
-            payload = json.loads(str(row["payload_json"] or "{}"))
+            payload = json.loads(row["payload_json"] if strict_json else str(row["payload_json"] or "{}"))
         except Exception:
+            if strict_json:
+                raise
             return None
+        if strict_json and not isinstance(payload, dict):
+            raise ValueError("状态记录不是 JSON 对象")
         return payload if isinstance(payload, dict) else None
 
     def upsert_bridge_source_index_entries(self, entries: list[Dict[str, Any]]) -> None:

@@ -19,6 +19,20 @@ def _service(tmp_path):
     return StationHReviewSelectionService({}, app_state_repository=repository), repository
 
 
+@pytest.mark.parametrize("bad_json", ["{", "", "[]"])
+def test_invalid_saved_review_is_not_an_absent_shift(tmp_path, bad_json):
+    service, repo = _service(tmp_path)
+    key = "2026-11-11|day"
+    assert service.get_selection("2026-11-11", "day") is None
+    with repo.connect() as conn:
+        conn.execute("INSERT INTO runtime_kv(namespace,key,payload_json,updated_at) VALUES (?,?,?,?)",
+                     (STATION_H_REVIEW_NAMESPACE, key, bad_json, "now"))
+    for shift in ("day", "night"):  # 当班读取和从上一班继承均不能吞掉读取错误。
+        with pytest.raises(RuntimeError, match="H楼审核数据读取失败"):
+            service.resolve_selection(duty_date="2026-11-11", duty_shift=shift)
+    assert repo.get_runtime_kv(STATION_H_REVIEW_NAMESPACE, key) == ({} if not bad_json else None)
+
+
 def test_operating_readings_persist_and_carry_only_equipment(tmp_path):
     service, _ = _service(tmp_path)
     service.save_selection(duty_date="2026-11-11", duty_shift="day",

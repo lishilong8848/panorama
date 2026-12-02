@@ -179,7 +179,6 @@ class StationHReviewSelectionService:
                 runtime_config=_runtime_config_from_handover_config(self.config),
                 app_dir=app_dir or get_app_dir(),
             )
-            repository.ensure_ready()
             return repository
         except Exception:
             return None
@@ -187,15 +186,14 @@ class StationHReviewSelectionService:
     def _get(self, duty_date: str, duty_shift: str) -> Dict[str, Any] | None:
         repository = self._repository
         if repository is None:
-            return None
+            raise RuntimeError("H楼审核状态库不可用")
         key = station_h_build_batch_key(duty_date, duty_shift)
         if "|" not in key or key.endswith("|"):
             return None
         try:
-            payload = repository.get_runtime_kv(STATION_H_REVIEW_NAMESPACE, key)
-        except Exception:
-            return None
-        return payload if isinstance(payload, dict) else None
+            return repository.get_runtime_kv(STATION_H_REVIEW_NAMESPACE, key, strict_json=True)
+        except Exception as exc:
+            raise RuntimeError(f"H楼审核数据读取失败（{key}）: {exc}") from exc
 
     def get_selection(self, duty_date: str, duty_shift: str) -> Dict[str, Any] | None:
         payload = self._get(duty_date, duty_shift)

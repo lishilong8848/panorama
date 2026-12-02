@@ -896,6 +896,7 @@ const HANDOVER_REVIEW_STATION_H_TEMPLATE = `
                 <td class="review-col-index">{{ rowIndex + 1 }}</td>
                 <td v-for="column in section.columns" :key="column.key">
                   <textarea class="review-cell-input" rows="1" v-model="row.cells[column.key]"
+                    :placeholder="section.name === '三、注意事项交接' && column.key === 'H' && hasAttentionDescription(row) ? defaultAttentionExecutor : ''"
                     :aria-label="section.name + ' 第' + (rowIndex + 1) + '行 ' + (column.label || column.key)"
                     :disabled="sectionEditingDisabled"></textarea>
                   <details v-if="isSectionPersonColumn(column)" class="person-picker-details" @toggle="$event.target.open && loadSectionPeople()">
@@ -2667,6 +2668,8 @@ function mountHandoverStationHApp(Vue) {
       const sectionPeopleError = ref("");
       let sectionPeopleLoaded = false;
       const sectionEditingDisabled = computed(() => saving.value || trainingRefreshing.value || attachmentUploading.value);
+      const defaultAttentionExecutor = computed(() => splitPersonNames(form.value.next_people_text)[0] || "");
+      const hasAttentionDescription = (row) => !["", "/"].includes(String(row.cells.B || "").trim());
       const sectionPeople = computed(() => splitPersonNames([
         form.value.current_people_text, form.value.next_people_text, form.value.long_day_people_text,
         ...Object.values(state.value.options).flat().map((item) => item.name), ...sectionEngineers.value,
@@ -3574,6 +3577,8 @@ function mountHandoverStationHApp(Vue) {
         refreshTraining,
         addTrainingRow,
         sectionEditingDisabled,
+        defaultAttentionExecutor,
+        hasAttentionDescription,
         sectionPeople,
         sectionPeopleLoading,
         sectionPeopleError,
