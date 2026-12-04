@@ -1,9 +1,10 @@
+import ssl
 from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
 import requests
-from urllib3.exceptions import MaxRetryError, ProtocolError
+from urllib3.exceptions import MaxRetryError, ProtocolError, SSLError as Urllib3SSLError
 
 from app.modules.feishu.service import feishu_token_manager as module
 from app.modules.feishu.service.bitable_target_resolver import BitableTargetResolver
@@ -29,6 +30,45 @@ def test_token_retries_timeout_once_and_caches_success(monkeypatch, timeout_type
 
 def _wrapped_reset():
     return requests.ConnectionError(ProtocolError("Connection aborted.", ConnectionResetError(10054, "test reset")))
+
+
+def _wrapped_ssl(error):
+    return requests.exceptions.SSLError(MaxRetryError(None, "/token", reason=Urllib3SSLError(error)))
+
+
+def _tls_eof():
+    return _wrapped_ssl(ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "EOF occurred in violation of protocol"))
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_inspection_token_eof_retries_only_authentication(monkeypatch, recovers):
+    from app.modules.feishu.service import bitable_client_runtime
+    from app.modules.inspection_data.service import inspection_data_upload_service as inspection
+
+    auth = {"app_id": "test-app", "app_secret": "test-secret", "timeout": 30}
+    response = Mock(status_code=200)
+    response.json.return_value = {"code": 0, "tenant_access_token": "fake-token"}
+    post = Mock(side_effect=[_tls_eof(), _tls_eof(), response if recovers else _tls_eof()])
+    sleep = Mock()
+    monkeypatch.setattr(module.requests, "post", post)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    monkeypatch.setattr(bitable_client_runtime, "feishu_token_manager", module.FeishuTokenManager())
+    monkeypatch.setattr(inspection, "require_feishu_auth_settings", lambda _: auth)
+    service = inspection.InspectionDataUploadService({})
+    client = service.make_bitable_client()
+    fields = Mock(status_code=200)
+    fields.json.return_value = {"code": 0, "data": {"items": [{"field_name": "test"}]}}
+    client.request_sender = Mock(return_value=fields)
+    if recovers:
+        assert client.list_fields("test-table") == [{"field_name": "test"}]
+        client.request_sender.assert_called_once()
+        assert client.request_sender.call_args.kwargs["method"] == "GET"
+    else:
+        with pytest.raises(RuntimeError, match="EOF"):
+            client.list_fields("test-table")
+        client.request_sender.assert_not_called()
+    assert [call.args[0] for call in post.call_args_list] == [module.AUTH_URL] * 3
+    assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
 
 
 @pytest.mark.parametrize("errors", [
@@ -63,6 +103,9 @@ def test_token_gives_up_after_bounded_connection_resets(monkeypatch):
     requests.ConnectionError("unverified string mentioning 10054"),
     requests.exceptions.SSLError(_wrapped_reset()),
     requests.exceptions.ProxyError(_wrapped_reset()),
+    _wrapped_ssl(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+    _wrapped_ssl(ssl.SSLError(1, "TLS version mismatch")),
+    requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING"),
 ])
 def test_token_does_not_retry_other_connection_failures(monkeypatch, error):
     post = Mock(side_effect=error)

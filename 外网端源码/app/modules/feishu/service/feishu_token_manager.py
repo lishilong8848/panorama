@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import errno
+import ssl
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict
 
 import requests
+from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
 
 from app.modules.feishu.service.feishu_auth_resolver import current_feishu_auth_settings
 
@@ -28,7 +30,7 @@ def _is_connection_reset(exc: BaseException) -> bool:
     seen = set()
     while pending:
         error = pending.pop()
-        if id(error) in seen or isinstance(error, (requests.exceptions.SSLError, requests.exceptions.ProxyError)):
+        if id(error) in seen or isinstance(error, (ssl.SSLError, requests.exceptions.SSLError, requests.exceptions.ProxyError)):
             continue
         seen.add(id(error))
         if isinstance(error, ConnectionResetError) or (
@@ -40,6 +42,23 @@ def _is_connection_reset(exc: BaseException) -> bool:
             nested for nested in (*error.args, error.__cause__, error.__context__, getattr(error, "reason", None))
             if isinstance(nested, BaseException)
         )
+    return False
+
+
+def _is_unexpected_tls_eof(exc: BaseException) -> bool:
+    # requests.SSLError -> MaxRetryError.reason -> urllib3.SSLError -> ssl.SSLEOFError.
+    # Follow the wrapped failure, not an unrelated exception in the implicit context.
+    seen = set()
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, ssl.SSLError):
+            return isinstance(exc, ssl.SSLEOFError) or getattr(exc, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
+        if isinstance(exc, MaxRetryError):
+            exc = exc.reason
+        elif isinstance(exc, (requests.exceptions.SSLError, Urllib3SSLError)):
+            exc = next((arg for arg in exc.args if isinstance(arg, BaseException)), exc.__cause__)
+        else:
+            return False
     return False
 
 
@@ -129,7 +148,7 @@ class FeishuTokenManager:
                         raise
                     time.sleep(1)
                 except OSError as exc:
-                    if attempt == 2 or not _is_connection_reset(exc):
+                    if attempt == 2 or not (_is_connection_reset(exc) or _is_unexpected_tls_eof(exc)):
                         raise
                     time.sleep(attempt + 1)
             response.raise_for_status()
