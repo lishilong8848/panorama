@@ -48,6 +48,7 @@ _IMAGE_CELL_PADDING_PX = 2
 # 这里在生成时烘焙进去，下载/上传/打印的 H_handover.xlsx 都自带正确打印配置。
 STATION_H_PRINT_LAST_COLUMN = "H"
 STATION_H_PRINT_DEFAULT_LAST_ROW = 50
+STATION_H_SIGNATURE_MIN_HEIGHT_PT = 36
 STATION_H_PRINT_ORIENTATION = "landscape"
 STATION_H_PRINT_PAPER_SIZE = 9  # openpyxl Worksheet.PAPERSIZE_A4
 
@@ -370,6 +371,12 @@ def build_station_h_workbook(
                 workbook.worksheets[0].title = STATION_H_DEFAULT_SHEET_TITLE
             worksheet = workbook[STATION_H_DEFAULT_SHEET_TITLE]
             template_max_row = int(worksheet.max_row or 1)
+            signature_row = next((r for r in range(template_max_row, 0, -1)
+                                  if worksheet[f"C{r}"].value == "交班值班长签字"
+                                  and worksheet[f"F{r}"].value == "接班值班长签字"), None)
+            if signature_row is not None:
+                signature_height = max(STATION_H_SIGNATURE_MIN_HEIGHT_PT,
+                                       worksheet.row_dimensions[signature_row].height or worksheet.sheet_format.defaultRowHeight)
             if section_rows is None:
                 # 兼容旧调用：无分类数据时按扁平字典整体写入（不插行）。
                 _write_values(worksheet, cell_values)
@@ -389,6 +396,9 @@ def build_station_h_workbook(
                         _write_cell(worksheet, f"{column_letter}{row + total_delta}", value)
                     # 分类区坐标忽略：以 section_rows 渲染结果为准
             wrap_and_fit_rows(worksheet)
+            if signature_row is not None:
+                dimension = worksheet.row_dimensions[signature_row + total_delta]
+                dimension.height = max(signature_height, dimension.height or 0)
             _apply_station_h_print_setup(
                 worksheet,
                 last_row=max(template_max_row, STATION_H_PRINT_DEFAULT_LAST_ROW) + total_delta,

@@ -16,6 +16,30 @@ SHEET_TITLE = "H楼"
 EMU_PER_PX = 9525
 
 
+@pytest.mark.parametrize(("sections", "row", "template_height"), [
+    (None, 49, 18), ({"新事件处理": [{"B": "事项"}] * 4}, 52, 18),
+    ({"三、注意事项交接": []}, 47, 18), ({"新事件处理": [{"B": "事项"}] * 2}, 50, 48),
+])
+def test_signature_height_follows_footer(tmp_path, sections, row, template_height):
+    template = tmp_path / "template.xlsx"
+    wb = openpyxl.load_workbook(builder.default_station_h_template_path())
+    wb[SHEET_TITLE].row_dimensions[49].height = template_height
+    wb.save(template)
+    wb.close()
+    output = builder.build_station_h_workbook(template, tmp_path / "handover.xlsx", {}, section_rows=sections)
+    wb = openpyxl.load_workbook(output)
+    try:
+        ws = wb[SHEET_TITLE]
+        assert (ws[f"C{row}"].value, ws[f"F{row}"].value) == ("交班值班长签字", "接班值班长签字")
+        assert ws.row_dimensions[row].height == max(36, template_height)
+        assert ws[f"G{row + 1}"].value == "审核人："
+        assert (ws.row_dimensions[row + 1].height or ws.sheet_format.defaultRowHeight) < 36
+        assert str(ws.print_area).endswith(f"$H${row + 1}")
+        assert ws.page_setup.fitToWidth == ws.page_setup.fitToHeight == 1
+    finally:
+        wb.close()
+
+
 def _write_mock_template(path: Path) -> Path:
     """构造与真实 H楼模板同构的本地小工作簿（带合并区域与格式）。"""
     workbook = openpyxl.Workbook()
