@@ -38,6 +38,11 @@
       "import_name": "pymysql"
     },
     {
+      "package": "cryptography",
+      "version": "45.0.3",
+      "import_name": "cryptography"
+    },
+    {
       "package": "playwright",
       "version": "1.51.0",
       "import_name": "playwright"

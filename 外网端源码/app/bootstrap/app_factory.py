@@ -687,6 +687,7 @@ def create_app(*, enable_lifespan: bool = True) -> FastAPI:
         try:
             yield
         finally:
+            await asyncio.to_thread(container.alarm_relay.stop)
             stop_watchdog = getattr(container, "stop_inspection_retrigger_watchdog", None)
             if callable(stop_watchdog):
                 await asyncio.to_thread(stop_watchdog, source="关闭自动", closing=True)

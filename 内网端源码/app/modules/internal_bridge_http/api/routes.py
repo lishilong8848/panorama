@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
+import os
 import re
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from app.config.inspection_data_config import INSPECTION_REPORT_TEMPLATES, InspectionPointRevisionConflict
 
 from app.modules.alarm_rule_export.service.alarm_rule_export_service import (
@@ -184,6 +185,61 @@ def _system_screenshot_state_file(config: Dict[str, Any]) -> str | None:
     if not isinstance(feature_cfg, dict):
         return None
     return str(feature_cfg.get("state_file", "") or "").strip() or None
+
+
+_ALARM_LAN = tuple(ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
+def _alarm_source(request: Request, *, pairing: bool):
+    bridge = _require_enabled_and_authorized(request)
+    container = getattr(request.app.state, "container", None)
+    runtime = _runtime_config(request)
+    if (bridge.get("enabled") is not True or not getattr(container, "runtime_services_armed", False)
+            or runtime.get("deployment", {}).get("role_mode") != "internal"):
+        raise HTTPException(status_code=503, detail="告警联动不可用")
+    # 即使旧桥有显式白名单，本接口仍只允许内网对端且必须独立验签。
+    try:
+        peer = ip_address(_client_host(request))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="告警联动请求无效") from None
+    if request.query_params or not (peer.is_loopback or any(peer in network for network in _ALARM_LAN)):
+        raise HTTPException(status_code=403, detail="告警联动请求无效")
+    if pairing and not peer.is_loopback:
+        # Never enroll an arbitrary host from the LAN when the original bridge allows all clients.
+        allowed = bridge.get("allowed_client_ips", [])
+        # A dedicated sender can narrow the list, or avoid changing other HTTP bridge routes.
+        # _require_enabled_and_authorized already enforced any existing bridge allowlist.
+        if "LIGHTHOUSE_ALARM_RELAY_IP" in os.environ:
+            allowed = [os.environ["LIGHTHOUSE_ALARM_RELAY_IP"]]
+        senders = {str(x).strip() for x in allowed if str(x).strip()} if isinstance(allowed,list) else set()
+        if senders != {str(peer)}:
+            raise HTTPException(status_code=403, detail="请为告警联动指定唯一的外网端地址")
+    if any(h in request.headers for h in ('origin','forwarded','x-forwarded-for')):
+        raise HTTPException(status_code=403, detail="告警联动只允许直接连接")
+    return container
+
+
+@router.get("/alarm-snapshots/peer",include_in_schema=False)
+def alarm_peer(request: Request) -> Response:
+    public = _alarm_source(request,pairing=True).alarm_snapshots.public_identity()
+    if not public:
+        raise HTTPException(status_code=403, detail="当前不接受设备配对")
+    return Response(public,media_type="text/plain",headers={"Cache-Control":"no-store"})
+
+
+@router.get("/alarm-snapshots")
+def alarm_snapshots(request: Request) -> Response:
+    public = request.headers.get('x-alarm-device','')
+    container = _alarm_source(request,pairing=bool(public))
+    result = container.alarm_snapshots.signed_response(
+        container, request.headers.get("X-Alarm-Time", ""), request.headers.get("X-Alarm-Nonce", ""),
+        request.headers.get("X-Alarm-Signature", ""), public,
+    )
+    if result is None:
+        raise HTTPException(status_code=403, detail="告警联动请求无效")
+    body, signature = result
+    return Response(body, media_type="application/json",
+                    headers={"Cache-Control": "no-store", "X-Alarm-Signature": signature})
 
 
 @router.get("/health")

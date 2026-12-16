@@ -28,6 +28,10 @@ _BUILDING_LOCKS = {building: threading.Lock() for building in ("D楼", "E楼")}
 _RETRIGGER_LOCK = threading.Lock()
 EMPTY_POINT_GROUP = {"points": {}, "remove": []}
 POINT_CONFIG_CACHE_SEC = 300
+E144_VOLTAGE = "1_0_164_1_604_0"
+E144_CURRENT = "1_0_164_1_614_0"
+ELECTRICAL_FAMILY = "electrical_inspection_family"
+E141_FANS = {"55_0_653_1_614_0": "E-141-CRAC-01", "55_0_654_1_614_0": "E-141-CRAC-02"}
 
 
 class PointSettingsConflict(ValueError):
@@ -61,7 +65,8 @@ def load_point_settings(config):
 
 def _save_settings(config, settings, *, cloud_buildings=(), changed_buildings=(), cloud_checks=None):
     old_revision = _settings_snapshot(config)[1]
-    revision = max(time.time_ns(), old_revision + 1)
+    # Reserve R+1..R+4 for successive runtime point overlays on old installations.
+    revision = max(time.time_ns(), old_revision + 5)
     previous = _cloud_point_metadata(config).get("cloud_revisions", {})
     versions = {b: revision if b in changed_buildings else previous.get(b, old_revision) for b in cloud_buildings}
     payload = {"revision": revision, "settings": settings, "cloud_buildings": sorted(cloud_buildings),
@@ -368,6 +373,78 @@ def _validate_target_collisions(groups):
                 occupied[key] = owner
 
 
+def e144_voltage_target(settings):
+    groups = (settings or {}).get("E楼", {})
+    group = groups.get(ELECTRICAL_FAMILY, {})
+    enabled = (set(group.get("baseline", {})) | set(group.get("points", {}))) - set(group.get("remove", []))
+    if (E144_CURRENT not in enabled or E144_VOLTAGE in group.get("remove", ())
+            or E144_VOLTAGE in group.get("explicitly_disabled", ())
+            or E144_VOLTAGE in group.get("targets", {})
+            or E144_VOLTAGE in group.get("status_rules", {})
+            or E144_VOLTAGE in group.get("correction_rules", {})
+            or len(enabled | {E144_VOLTAGE}) > 2000):
+        return None
+    sheet = "电气系统西区"
+    slots = {"day_1": "L5", "day_2": "L6", "night_1": "L7", "night_2": "L8"}
+    for other in groups.values():
+        for target in other.get("targets", {}).values():
+            cells = {target.get("cell"), *target.get("round_cells", {}).values()}
+            if target.get("sheet") == sheet and cells.intersection(slots.values()):
+                return None
+    workbook = next((w for w, sheets in inspection_target_options("E楼").items() if sheet in sheets), None)
+    if workbook:
+        return {"workbook": workbook, "sheet": sheet, "cell": "L6", "round_cells": slots}
+    return None
+
+
+# 已逐台核对的电池室设备资源号，顺序为 01、02；D楼 611 为外风机。
+BATTERY_ROOMS = {
+    "D楼": {141: (772, 773), 118: (774, 775), 246: (1220, 1221), 217: (1222, 1223),
+            346: (1224, 1225), 316: (1226, 1227), 446: (1228, 1229), 416: (1230, 1231)},
+    "E楼": {141: (653, 654), 118: (1242, 656), 246: (657, 658), 217: (659, 660),
+            221: (661, 662), 251: (663, 664), 346: (665, 666), 316: (667, 668),
+            320: (669, 670), 350: (671, 672), 446: (673, 674), 416: (675, 676),
+            420: (677, 678), 450: (679, 680)},
+}
+D118_READINGS = {"70_0_775_1_600_0": "回风温度", "70_0_775_1_602_0": "回风湿度"}
+D_BATTERY_READINGS = {
+    (f"D-{room}-CRAC-{number:02}", f"1#{metric}"): f"70_0_{resource}_1_{signal}_0"
+    for room, resources in BATTERY_ROOMS["D楼"].items()
+    for number, resource in enumerate(resources, 1)
+    for signal, metric in ((600, "回风温度"), (602, "回风湿度"))
+}
+
+
+def battery_additions(building, group, *, include_configured=False):
+    baseline = group.get("baseline", {})
+    excluded = set(group.get("remove", ())) | set(group.get("explicitly_disabled", ()))
+    existing = set(baseline) | set(group.get("points", {}))
+    additions = {}
+    for room, resources in BATTERY_ROOMS.get(building, {}).items():
+        for number, resource in enumerate(resources, 1):
+            device = f"{building[0]}-{room}-CRAC-{number:02}"
+            prefix = f"{70 if building == 'D楼' else 55}_0_{resource}_1_"
+            signals = (600, 602) if building == "D楼" else (602, 603)
+            for signal, metric in zip(signals, ("回风温度", "回风湿度")):
+                source = f"{prefix}{signal}_0"
+                if source in excluded:
+                    break
+                if source in D118_READINGS and source not in baseline and "70_0_774_1_600_0" in baseline:
+                    if source not in existing:
+                        additions[source] = device
+                    continue
+                point = baseline.get(source, {})
+                if (point.get("name", "").removeprefix("1#") != metric
+                        or device not in [part.strip() for part in point.get("path", "").split("/")]):
+                    break
+            else:
+                signal = 614 if building == "E楼" else (606 if room in (141, 118) else 610)
+                pid = f"{prefix}{signal}_0"
+                if (pid not in existing or include_configured) and pid not in excluded:
+                    additions[pid] = device
+    return additions if len((existing - excluded) | additions.keys()) <= 2000 else {}
+
+
 def query_rules(settings):
     """产出与内网 normalize_inspection_point_overrides 完全一致（幂等）的规则。
 
@@ -381,6 +458,10 @@ def query_rules(settings):
         for family, group in (groups or {}).items():
             baseline_keys = {i for i in group.get("baseline", {}) if not LOCAL_POINT_ID.fullmatch(i)}
             point_keys = {i for i in group.get("points", {}) if not LOCAL_POINT_ID.fullmatch(i)}
+            if building == "E楼" and family == ELECTRICAL_FAMILY and e144_voltage_target(settings):
+                point_keys.add(E144_VOLTAGE)
+            if family == "hvac_inspection_family":
+                point_keys.update(battery_additions(building, group))
             normalized = {
                 "add": sorted({str(i).strip() for i in (point_keys - baseline_keys)}),
                 "remove": sorted({str(i).strip() for i in (group.get("remove", []) or []) if not LOCAL_POINT_ID.fullmatch(i)}),
@@ -466,6 +547,11 @@ def sync_point_settings(config, settings, *, bridge=None, building=None):
     elif saved != settings or not revision:
         raise PointSettingsConflict("巡检测点配置已变更，拒绝同步旧配置")
     rules = query_rules(saved)
+    if any(battery_additions(b, groups.get("hvac_inspection_family", {})) for b, groups in saved.items()):
+        revision += 4
+    elif (E144_VOLTAGE in rules.get("E楼", {}).get(ELECTRICAL_FAMILY, {}).get("add", ())
+            and E144_VOLTAGE not in saved["E楼"][ELECTRICAL_FAMILY].get("points", {})):
+        revision += 1
     response = bridge.put_inspection_point_rules(rules, revision=revision)
     remote_revision = response.get("revision")
     if (not response.get("ok") or response.get("point_overrides") != rules

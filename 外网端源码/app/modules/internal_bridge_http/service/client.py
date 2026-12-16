@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hmac
 import json
 import re
+import secrets
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Tuple
+
+from app.modules.internal_bridge_http.service.alarm_transport import PULL_PATH, alarm_request
 
 
 class InternalBridgeHttpError(RuntimeError):
@@ -233,6 +237,23 @@ class InternalBridgeHttpClient:
         if match:
             return urllib.parse.unquote(match.group(1).strip().strip('"'))
         return ""
+
+    def alarm_snapshots(self, key: bytes, public: str = "") -> list[dict]:
+        stamp, nonce = str(int(time.time())), secrets.token_hex(16)
+        message = f"GET {PULL_PATH}\n{stamp}\n{nonce}".encode("ascii")
+        raw, signature = alarm_request(self.base_url + PULL_PATH, PULL_PATH, {
+            **({"X-Alarm-Device":public} if public else {}),
+            "X-Alarm-Time": stamp, "X-Alarm-Nonce": nonce,
+            "X-Alarm-Signature": hmac.digest(key, message, "sha256").hex(),
+        })
+        expected = hmac.digest(key, f"RESPONSE\n{nonce}\n".encode("ascii") + raw, "sha256").hex()
+        if not hmac.compare_digest(signature, expected):
+            raise InternalBridgeHttpError("告警快照验签失败")
+        payload = json.loads(raw)
+        if (not isinstance(payload, dict) or payload.get("ok") is not True
+                or not isinstance(payload.get("snapshots"), list) or len(payload["snapshots"]) > 7):
+            raise InternalBridgeHttpError("告警快照响应无效")
+        return payload["snapshots"]
 
     def health(self) -> Dict[str, Any]:
         return self._request("GET", "/api/internal-bridge/health")

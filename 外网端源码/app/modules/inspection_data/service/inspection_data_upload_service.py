@@ -26,6 +26,7 @@ from app.modules.feishu.service.bitable_client_runtime import FeishuBitableClien
 from app.modules.feishu.service.feishu_auth_resolver import require_feishu_auth_settings
 from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient
 from app.modules.inspection_data.service.point_settings import (
+    D118_READINGS, D_BATTERY_READINGS, E144_VOLTAGE, ELECTRICAL_FAMILY, e144_voltage_target, battery_additions,
     load_point_settings, query_rules, refresh_cloud_point_settings, sync_point_settings,
 )
 from app.shared.utils.atomic_file import atomic_write_text
@@ -283,6 +284,35 @@ def _numeric(value: Any, field: str) -> float | None:
     return result if math.isfinite(result) else None
 
 
+def _e144_voltage_input(entry, group, settings, log):
+    target = e144_voltage_target(settings)
+    if not target or E144_VOLTAGE not in entry.get("point_ids", ()):
+        return entry, group
+    index = entry["point_ids"].index(E144_VOLTAGE)
+    place, device, metric, raw = entry["rows"][index]
+    # Only inherit merged labels within this device group, never across an explicit position change.
+    if not _text(device):
+        for prior_place, prior_device, _, _ in reversed(entry["rows"][:index]):
+            if _text(prior_place) and _text(place) and _key(place) != _key(prior_place):
+                break
+            place = _text(place) or prior_place
+            if _text(prior_device):
+                device = prior_device
+                break
+    missing = any(E144_VOLTAGE in entry.get(key, ()) for key in (
+        "zero_filled_point_ids", "zero_filled_sample_point_ids", "unlabelled_point_ids"))
+    phase = r"U?(?:AB|BC|CA)"
+    voltage_label = rf"(?:平均_?线电压|电压|线电压|{phase}_?线电压|线电压_?{phase})"
+    valid = (not missing and _key(device) == "E-144-AH-202_2#市电进线_电量仪"
+             and not re.search(r"[ABCD](?:楼|-\d{3})", _text(place))
+             and re.fullmatch(voltage_label + r"(?:_?KV|\(KV\))", _key(metric).upper())
+             and _numeric(raw, "电压(kV)") is not None)
+    if not valid:
+        log("[巡检数据处理] E-144-AH-202 电压未取得同设备 kV 实测，跳过604，保留其他测点")
+        return {**entry, **{k: entry[k][:index] + entry[k][index+1:] for k in ("point_ids", "rows")}}, group
+    return entry, {**group, "targets": {**group.get("targets", {}), E144_VOLTAGE: target}}
+
+
 def _on_off(value: Any) -> str:
     # Only explicit on/off points use this mapping, never alarm or switch health.
     text = _text(value)
@@ -293,7 +323,37 @@ def _on_off(value: Any) -> str:
     return ""
 
 
-def _fan_control_states(point_rows, point_ids, status_rules):
+def _battery_input(entry, group, log):
+    candidates = battery_additions(entry["building"], group, include_configured=True)
+    added = set(candidates)
+    if not added or not entry.get("point_ids"):
+        return entry, group, set()
+    missing = set().union(*(entry.get(key, ()) for key in (
+        "zero_filled_point_ids", "zero_filled_sample_point_ids", "unlabelled_point_ids")))
+    notes = dict(group.get("points", {}))
+    ids, rows = [], []
+    for pid, row in zip(entry["point_ids"], entry["rows"]):
+        if pid in added:
+            place, device, name, raw = row
+            speed = _numeric(_text(raw).replace("％", "%"), "转速(%)")
+            label = _key(name).replace("％", "%")
+            buildings = set(re.findall(r"([ABCDE])(?:楼|-\d{3})", _text(place)))
+            if pid in D118_READINGS:
+                valid = label.removeprefix("1#") == D118_READINGS[pid] and _numeric(raw, "") is not None
+            else:
+                valid = (label in {"风机转速", "风机转速(%)", "风机转速_%", "风机转速%"}
+                         and speed is not None and 0 <= speed <= 100)
+            if (pid in missing or _key(device) != candidates[pid] or not valid
+                    or buildings - {entry["building"][0]}):
+                log(f"[巡检数据处理] {candidates[pid]} {pid} 缺少有效同批实测，已跳过")
+                continue
+            notes.setdefault(pid, f"{candidates[pid]}｜" + D118_READINGS.get(pid, "整机启停：风机转速>20%"))
+        ids.append(pid)
+        rows.append(row)
+    return {**entry, "point_ids": ids, "rows": rows}, {**group, "points": notes}, added - D118_READINGS.keys()
+
+
+def _fan_control_states(point_rows, point_ids, status_rules, extra_fans=()):
     readings = {
         row["测点ID"]: status_fields(status_rules[row["测点ID"]], row["测点原始值"]).get("状态判定")
         for row in point_rows
@@ -301,6 +361,13 @@ def _fan_control_states(point_rows, point_ids, status_rules):
         and row["测点备注"].partition("｜")[0] == row["设备编号"]
         and status_rules.get(row["测点ID"], {}).get("type") == "状态"
     }
+    for row in point_rows:
+        pid = row["测点ID"]
+        if pid in extra_fans and pid not in status_rules:
+            speed = _numeric(_text(row["测点原始值"]).replace("％", "%"), "转速(%)")
+            if speed is not None and 0 <= speed <= 100 and row.get("采样时间"):
+                readings[pid] = "√" if speed > 20 else "△"
+                row.update({"状态判定": readings[pid], "测点类型": "状态"})
     return {i: {"√": "开启", "△": "关闭"}.get(readings[point_id], "")
             for i, point_id in enumerate(point_ids) if point_id in readings}
 
@@ -437,6 +504,7 @@ class InspectionDataUploadService:
 
     @staticmethod
     def parse_samples(samples, *, building: str, catalog=None, value_time: str, allow_unmapped: bool = False,
+                      point_ids: list[str] | None = None,
                       matched_rows: dict[tuple[int, str], list[int]] | None = None,
                       corrections: dict[int, str] | None = None, fan_states: dict[int, str] | None = None) -> dict[str, Any]:
         devices = [d for d in (load_catalog() if catalog is None else catalog) if d["building"] == building]
@@ -479,6 +547,10 @@ class InspectionDataUploadService:
                     continue
                 metric = "启停状态"
             source_device = _key(device_name)
+            if building == "D楼":
+                expected = D_BATTERY_READINGS.get((source_device, metric))
+                if expected and (point_ids is None or point_ids[row_number - 1] == expected):
+                    metric = metric.removeprefix("1#")
             parallel_point = (re.fullmatch(r"([1-9]\d*)#_(电池电压_V|冷却液温度_℃)", metric)
                               if source_device in {"柴发并机系统", f"{building[0]}-178-柴发并机系统"} else None)
             tank_point = (re.fullmatch(r"([1-9]\d*)#油箱体积", metric)
@@ -942,6 +1014,11 @@ class InspectionDataUploadService:
                 cancel()
                 entry = sources[building][family]
                 group = (point_settings or {}).get(building, {}).get(family, {})
+                extra_fans = ()
+                if building == "E楼" and family == ELECTRICAL_FAMILY:
+                    entry, group = _e144_voltage_input(entry, group, point_settings, log)
+                if family == HVAC_FAMILY:
+                    entry, group, extra_fans = _battery_input(entry, group, log)
                 missing_rows = set(entry.get("zero_filled_point_ids", ()))
                 missing_samples = set(entry.get("zero_filled_sample_point_ids", ()))
                 missing_ids = missing_rows | missing_samples
@@ -954,6 +1031,12 @@ class InspectionDataUploadService:
                 real_points = [r for r in point_rows if r["测点ID"] not in missing_ids]
                 added_ids = set(entry.get("point_overrides", {}).get("add", []))
                 samples = entry["rows"]
+                if (building == "E楼" and family == ELECTRICAL_FAMILY
+                        and E144_VOLTAGE in entry.get("point_ids", ()) and e144_voltage_target(point_settings)):
+                    # Only the device summary uses a canonical label; keep the actual source name in the detail.
+                    idx = entry["point_ids"].index(E144_VOLTAGE)
+                    samples = list(samples)
+                    samples[idx] = [*samples[idx][:2], "电压(kV)", samples[idx][3]]
                 if missing_ids or unnamed:
                     def sample_for_device(pid, row):
                         if pid in missing_rows:
@@ -967,10 +1050,11 @@ class InspectionDataUploadService:
 
                     samples = (sample_for_device(pid, row) for pid, row in zip(entry["point_ids"], samples))
                 usable_unmapped = added_ids | (unnamed & set(group.get("targets", {})))
-                fan_states = (_fan_control_states(point_rows, entry.get("point_ids", []), group.get("status_rules", {}))
+                fan_states = (_fan_control_states(point_rows, entry.get("point_ids", []), group.get("status_rules", {}), extra_fans)
                               if family == HVAC_FAMILY else {})
                 p = self.parse_samples(
                     samples, building=building, value_time=entry["value_time"], corrections=corrections, fan_states=fan_states,
+                    point_ids=entry.get("point_ids"),
                     catalog=[d for d in catalog if d["discipline"] == contract["discipline"]],
                     allow_unmapped=bool(entry.get("requested_point_ids")
                                         and any(r["测点ID"] in usable_unmapped and _usable_reading(r["测点原始值"])

@@ -98,6 +98,70 @@ def test_json_and_xlsx_calculate_identically_across_boundaries(tmp_path, calc, b
     assert json_result.values["PUE"] == (0.833 if building == "A楼" else 1.0)
 
 
+@pytest.mark.parametrize("building", ["C楼", "D楼"])
+@pytest.mark.parametrize("extension", ["json", "xlsx"])
+def test_c_mains_rollover_only_corrects_c_mains(tmp_path, calc, building, extension):
+    payload = _payload("2026-12-09", building)
+    rows = payload["sheets"][0]["rows"]
+    mains = [122279544, 122290392, 122301320, 122312224, 122323128, 122334064,
+             122344936, 122355840, 122366704, 122377592, 122388432, 122399344,
+             22410194, 22421096, 22431994, 22442856, 22453664, 22464494,
+             22475316, 22486088, 22496788, 22507572, 22518352, 22529076, 22539722]
+    for row in rows[3:]:
+        if row[3] in ("市电总用电量", "HVDC总出线"):
+            row[5:30] = mains
+        elif row[3] in ("IT总用电量", "光伏发电量", "柴发总发电量"):
+            row[5:30] = [0] * 24 + [{"IT总用电量": 231968, "光伏发电量": 142.21}.get(row[3], 0)]
+    writer = _write_json if extension == "json" else _write_xlsx
+    path = writer(tmp_path / f"source.{extension}", payload)
+    result = calc.calculate_monthly_report(str(path), building, "2026-12-09")
+    assert result.values["市电总用电量"] == (260178 if building == "C楼" else 99989150)
+    assert result.values["HVDC总出线"] == 99989150
+    if building == "C楼":
+        assert result.values["PUE"] == 1.121
+
+
+@pytest.mark.parametrize("readings", [
+    [100, 120, 130], [100, 80, 120], [100000010, 0, 100000020],
+    [122399344, 22410194, 22410190], [122399344, 22399343],
+    [122000000, 122010000, 22510000, 22520000],
+])
+def test_c_mains_does_not_infer_rollover_from_other_anomalies(calc, readings):
+    assert calc._c_mains_rollover_usage(readings) is None
+
+
+@pytest.mark.parametrize("hour", [1, 12, 24])
+def test_rollover_auto_upload_fields(tmp_path, calc, monkeypatch, hour):
+    day = "2026-12-31"
+    payload = _payload(day, "C楼")
+    for row in payload["sheets"][0]["rows"][3:]:
+        if row[3] == "市电总用电量":
+            row[5:30] = [122000000 + i * 10000 - (100000000 if i >= hour else 0) for i in range(25)]
+        if row[3] == "IT总用电量":
+            row[5:30] = [i * 8000 for i in range(25)]
+    path = _write_json(tmp_path / "c.json", payload)
+    sent, logs = [], []
+    client = calc.FeishuBitableClient
+    monkeypatch.setattr(client, "list_records", lambda *a, **kw: [])
+    monkeypatch.setattr(client, "batch_create_records", lambda self, table, fields: sent.extend(fields))
+    monkeypatch.setattr(client, "upload_attachment", lambda *_: "test")
+    monkeypatch.setattr(client, "upload_attachment_record", lambda *a, **kw: {})
+    cfg = {"feishu": {
+        "enable_upload": True, "app_id": "test", "app_secret": "test", "app_token": "test",
+        "calc_table_id": "calc", "attachment_table_id": "attachment", "date_field_mode": "text",
+        "date_field_day": 1, "date_tz_offset_hours": 8, "timeout": 1, "report_type": "全景平台月报",
+        "skip_zero_records": False, "local_mysql": {"enabled": False},
+    }}
+    calc.run_with_explicit_file_items(cfg, [{"building": "C楼", "file_path": str(path), "upload_date": day}],
+                                      emit_log=logs.append)
+    fields = {row["项目"]: row for row in sent}
+    assert fields["市电进线"]["用电量"] == 240000
+    assert fields["PUE"]["用电量"] == 1.25
+    assert all(row["日期"] == day and row["楼栋"] == "C楼" for row in sent)
+    assert sum("电表翻转自动修正" in msg for msg in logs) == 1
+    assert json.loads(path.read_text(encoding="utf-8")) == payload
+
+
 def test_json_uses_embedded_building_and_date_when_not_supplied(tmp_path, calc):
     path = _write_json(tmp_path / "unrelated_filename.json", _payload("2026-10-31", "B楼"))
     result = calc.calculate_monthly_report(str(path))

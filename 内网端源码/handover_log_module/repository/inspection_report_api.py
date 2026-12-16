@@ -119,11 +119,47 @@ def _query_once(client, *, building: str, source_family: str, rules: dict, start
             parts = point.rsplit("_", 3)
             (states if len(parts) == 4 and parts[1] == "2" else measurements).append(point)
         groups = [group for group in (states, measurements) if group]
+    # Keep supplemental points isolated from the existing measurements and status batches.
+    extra = set()
+    if hvac and building == "D楼":
+        extra = {f"70_0_{n}_1_606_0" for n in (772, 773, 774, 775)}
+        extra.update(f"70_0_{n}_1_610_0" for n in range(1220, 1232))
+        extra.update({"70_0_775_1_600_0", "70_0_775_1_602_0"})
+    elif hvac and building == "E楼":
+        extra = {f"55_0_{n}_1_614_0" for n in (653, 654, 1242, *range(656, 681))}
+    elif building == "E楼" and source_family == "electrical_inspection_family":
+        extra = {"1_0_164_1_604_0"}
+    optional = extra.intersection(rules.get("add", ()), selected_ids)
+    if len(optional) == len(selected_ids):
+        optional.clear()
+    if optional:
+        groups = [[pid for pid in group if pid not in optional] for group in groups]
+        groups = [group for group in groups if group] + [sorted(optional)]
     pending = list(reversed(groups))
     sample_ids, rows, unlabelled_ids = [], [], []
     value_time = None
     while pending:
         ids_to_read = pending.pop()
+        if ids_to_read[0] in optional:
+            try:
+                when, ids, samples, unnamed_ids = _read_point_chunk(
+                    client, init, parameters, ids_to_read, start, end, latest_sample, True,
+                )
+            except ReportApiUnauthorized:
+                raise
+            except (ReportApiError, ReportGridParseError, ReportNoSamples, ValueError, OSError):
+                continue
+            if when == value_time:
+                position = device = ""
+                for pid, sample in zip(ids, samples):
+                    place, name, metric, raw = sample
+                    if place and place != position:
+                        position, device = place, ""
+                    device = name or device
+                    if pid in ids_to_read and pid not in unnamed_ids and str(device).strip():
+                        sample_ids.append(pid)
+                        rows.append([position, device, metric, raw])
+            continue
         try:
             when, ids, samples, unnamed_ids = _read_point_chunk(
                 client, init, parameters, ids_to_read, start, end, latest_sample, len(ids_to_read) != len(selected_ids),

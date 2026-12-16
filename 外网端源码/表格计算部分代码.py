@@ -8,6 +8,7 @@ import warnings
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import openpyxl
@@ -207,6 +208,7 @@ class CalculationResult:
     values: Dict[str, float]
     records: List[CalculatedRecord]
     missing_metrics: List[str]
+    rollover_note: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -276,6 +278,26 @@ def _calc_base_value(source: Optional[RowSource], method: str) -> Optional[float
     if method == "所有数据求和":
         return source.data_sum
     raise ValueError(f"未知计算方式: {method}")
+
+
+def _c_mains_rollover_usage(readings: List[float]) -> Optional[Tuple[float, str]]:
+    # C楼市电是汇总读数；其中一块表翻转时，汇总值仍可能高于一亿。
+    modulus = 100_000_000
+    steps = [b - a for a, b in zip(readings, readings[1:])]
+    drops = [i for i, step in enumerate(steps) if step < 0]
+    if len(drops) != 1 or min(readings) < 0:
+        return None
+    index = drops[0]
+    steps[index] += modulus
+    # 翻转后的增量应与当日其余正增量同量级；不把掉零后跳回或普通回退当翻转。
+    normal = [step for i, step in enumerate(steps) if i != index and step > 0]
+    if not normal or steps[index] < 0 or max(steps) > 3 * median(normal):
+        return None
+    usage = math.fsum(steps)
+    if usage >= modulus * 0.01:
+        return None
+    return usage, (f"市电累计读数 {readings[index]} → {readings[index+1]}，"
+                   f"补回 {modulus}，该时段增量={steps[index]:.2f}，日电量={usage:.2f} kWh")
 
 
 def _sum_values(values: Dict[str, float], metrics: Iterable[str]) -> float:
@@ -471,10 +493,16 @@ def _calculate_monthly_report_workbook(
     values: Dict[str, float] = {}
     records: List[CalculatedRecord] = []
     missing_metrics: List[str] = []
+    rollover_note = ""
 
     for metric, method in BASE_RULES:
         source = source_map.get(metric)
         raw_value = _calc_base_value(source, method)
+        if building == "C楼" and metric == "市电总用电量" and source is not None:
+            corrected = _c_mains_rollover_usage(source.data_values)
+            if corrected is not None:
+                raw_value, rollover_note = corrected
+                method = "次日零点-当日零点+100000000（市电翻转）"
         if raw_value is None:
             missing_metrics.append(metric)
             raw_value = 0.0
@@ -522,6 +550,7 @@ def _calculate_monthly_report_workbook(
         values=values,
         records=records,
         missing_metrics=missing_metrics,
+        rollover_note=rollover_note,
     )
     return result
 

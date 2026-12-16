@@ -225,6 +225,20 @@ def _internal_config_payload(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _internal_config_for_disk(config: Dict[str, Any]) -> Dict[str, Any]:
+    # 精简配置落盘时保留本机连接和访问限制，不能通过控制台读写这些字段。
+    data = _internal_config_payload(config)
+    db = config.get("features", {}).get("alarm_export", {}).get("db")
+    if isinstance(db, dict):
+        data["features"]["alarm_export"] = {"db": copy.deepcopy(db)}
+        bridge = config.get("common", {}).get("internal_bridge_http", {})
+        if isinstance(bridge, dict):
+            data["common"]["internal_bridge_http"] = {
+                k: copy.deepcopy(bridge[k]) for k in ("enabled", "allowed_client_ips", "bind_host", "port") if k in bridge
+            }
+    return data
+
+
 def _merge_internal_config_payload(current: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("请求体必须是 JSON 对象")
@@ -441,6 +455,7 @@ def create_app(*, enable_lifespan: bool = True) -> FastAPI:
         try:
             yield
         finally:
+            await asyncio.to_thread(container.alarm_snapshots.stop)
             runtime_status_coordinator = getattr(container, "runtime_status_coordinator", None)
             if runtime_status_coordinator is not None:
                 try:
@@ -1786,7 +1801,7 @@ def create_app(*, enable_lifespan: bool = True) -> FastAPI:
             saved = save_settings(merged, container.config_path)
             atomic_write_text(
                 container.config_path,
-                json.dumps(_internal_config_payload(saved), ensure_ascii=False, indent=2) + "\n",
+                json.dumps(_internal_config_for_disk(saved), ensure_ascii=False, indent=2) + "\n",
             )
             container.reload_config(saved)
             container.add_system_log("[配置] 已保存内网端配置并重新加载")

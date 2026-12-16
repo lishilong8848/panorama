@@ -12,6 +12,7 @@ RUNTIME_DEPENDENCY_SPECS: List[Dict[str, str]] = [
     {"package": "Pillow", "import_name": "PIL"},
     {"package": "requests", "import_name": "requests"},
     {"package": "pymysql", "import_name": "pymysql"},
+    {"package": "cryptography", "import_name": "cryptography"},
     {"package": "playwright", "import_name": "playwright"},
     {"package": "python-multipart", "import_name": "multipart"},
 ]

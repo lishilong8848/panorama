@@ -58,6 +58,75 @@ def query(client, rules=None):
     return api._query_once(client, building="D楼", source_family=FAMILY, rules=rules or {}, start=START, end=END)
 
 
+@pytest.mark.parametrize("building,extra", [
+    ("D楼", [f"70_0_{i}_1_606_0" for i in range(772, 776)]
+     + [f"70_0_{i}_1_610_0" for i in range(1220, 1232)] + ["70_0_775_1_600_0", "70_0_775_1_602_0"]),
+    ("E楼", [f"55_0_{i}_1_614_0" for i in (653, 654, 1242, *range(656, 681))]),
+])
+def test_one_extra_group_per_building(monkeypatch, building, extra):
+    family = "hvac_inspection_family"
+    calls = []
+    def read(client, init, params, ids, *args):
+        calls.append(ids)
+        if len(ids) > 1:
+            raise TimeoutError()
+        return "09:45", ids, [["位置", "设备", "温度", "25"]], []
+    monkeypatch.setattr(api, "_read_point_chunk", read)
+    result = api._query_once(Client(None, family), building=building, source_family=family,
+                             rules={"baseline": ["1_2"], "add": extra}, start=START, end=END)
+    assert calls == [["1_2"], sorted(extra)]
+    assert result["zero_filled_point_ids"] == extra
+    assert result["rows"][0][3] == "25"
+
+
+def test_e141_optional_fans_never_merge_stale_samples(monkeypatch):
+    first, second = "55_0_653_1_614_0", "55_0_654_1_614_0"
+    family = "hvac_inspection_family"
+    def read(client, init, params, ids, *args):
+        stamp = "09:40" if first in ids else "09:45"
+        return f"2026-11-04 {stamp}:00", ids, [["位置", "设备", "测点", "80.00"] for _ in ids], []
+    monkeypatch.setattr(api, "_read_point_chunk", read)
+    result = api._query_once(Client(None, family), building="E楼", source_family=family,
+                             rules={"baseline": ["1_2"], "add": [first, second]}, start=START, end=END)
+    assert result["zero_filled_point_ids"] == [first, second]
+    assert result["rows"][0][3] == "80.00"
+
+
+def test_battery_probes_in_separate_group_allow_partial_return(monkeypatch):
+    family = "hvac_inspection_family"
+    baseline = [f"55_0_{device}_1_{signal}_0" for device in (657, 658) for signal in (602, 603)]
+    fans = [f"55_0_{device}_1_614_0" for device in (657, 658)]
+    calls = []
+    def read(client, init, params, ids, *args):
+        calls.append(ids)
+        found = ids[:1] if ids == fans else ids
+        return "2026-11-04 09:45:00", found, [["位置", "设备", "测点", "20"] for _ in found], []
+    monkeypatch.setattr(api, "_read_point_chunk", read)
+    result = api._query_once(Client(None, family), building="E楼", source_family=family,
+                             rules={"baseline": baseline, "add": fans}, start=START, end=END)
+    assert calls == [baseline, fans]
+    assert result["zero_filled_point_ids"] == fans[1:]
+
+
+@pytest.mark.parametrize("mode", ["ok", "timeout", "stale"])
+def test_e144_voltage_is_isolated(monkeypatch, mode):
+    current, voltage = "1_0_164_1_614_0", "1_0_164_1_604_0"
+    calls = []
+    def read(client, init, params, ids, *args):
+        calls.append(ids)
+        if ids == [voltage] and mode == "timeout":
+            raise TimeoutError()
+        stamp = "09:40" if ids == [voltage] and mode == "stale" else "09:45"
+        return f"2026-11-04 {stamp}:00", ids, [["位置", "设备", "测点", "12"]], []
+    monkeypatch.setattr(api, "_read_point_chunk", read)
+    family = "electrical_inspection_family"
+    result = api._query_once(Client(None, family), building="E楼", source_family=family,
+                             rules={"baseline": [current], "add": [voltage]}, start=START, end=END)
+    assert calls == [[current], [voltage]]
+    assert result["rows"][0][-1] == "12"
+    assert result.get("zero_filled_point_ids", []) == ([] if mode == "ok" else [voltage])
+
+
 @pytest.mark.parametrize("building", ["D楼", "E楼"])
 @pytest.mark.parametrize("family", list(INSPECTION_REPORT_TEMPLATES))
 def test_direct_protocol_default_points_and_first_sample(building, family):

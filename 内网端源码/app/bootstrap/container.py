@@ -18,6 +18,7 @@ from app.config.runtime_role import apply_forced_role_mode, forced_role_mode_fro
 from app.config.settings_loader import load_bootstrap_settings, save_settings
 from app.modules.network.service.wifi_switch_service import WifiSwitchService
 from app.modules.report_pipeline.service.job_service import JobService
+from app.modules.internal_bridge_http.service.alarm_snapshots import AlarmSnapshots
 from app.modules.shared_bridge.service.shared_bridge_runtime_service import SharedBridgeRuntimeService
 from app.modules.shared_bridge.service.bridge_status_presenter import (
     apply_external_source_cache_backfill_overlays,
@@ -131,6 +132,7 @@ class AppContainer:
     _alarm_rule_export_run_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _system_screenshot_capture_run_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _system_log_next_id: int = 0
+    alarm_snapshots: AlarmSnapshots = field(default_factory=AlarmSnapshots, init=False, repr=False)
 
     def _configured_deployment_snapshot(self) -> Dict[str, Any]:
         common = self.config.get("common", {}) if isinstance(self.config, dict) else {}
@@ -1370,6 +1372,7 @@ class AppContainer:
             self.runtime_services_armed = True
             _report_progress("starting_shared_bridge")
             self.start_shared_bridge(source=source)
+            self.alarm_snapshots.start(self)
             alarm_rule_export_cfg = self.runtime_config.get("alarm_rule_export", {})
             if not isinstance(alarm_rule_export_cfg, dict):
                 alarm_rule_export_cfg = {}
@@ -1696,6 +1699,7 @@ class AppContainer:
             return {"ok": False, "changed": False, "saved": [], "error": str(exc)}
 
     def stop_role_runtime_services(self, source: str = "退出当前系统") -> Dict[str, Any]:
+        self.alarm_snapshots.stop()
         role_mode = str(self.deployment_snapshot().get("role_mode", "") or "").strip().lower()
         results: Dict[str, Any] = {}
         cancelled_jobs: list[str] = []

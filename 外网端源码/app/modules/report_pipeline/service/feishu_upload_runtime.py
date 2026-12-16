@@ -286,6 +286,8 @@ def upload_results_to_feishu(
         date_text = str(upload_date_text or "-").strip() or "-"
         pue_value = result.values.get("PUE")
         pue_text = "-" if pue_value is None else f"{float(pue_value):.3f}"
+        if getattr(result, "rollover_note", ""):
+            emit_log(f"[电表翻转自动修正] 楼栋={building_text} 日期={date_text} {result.rollover_note} PUE={pue_text}")
         emit_log(f"[飞书上传] 楼栋={building_text} 日期={date_text} PUE={pue_text}")
 
         try:

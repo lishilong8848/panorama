@@ -21,6 +21,7 @@ from app.modules.inspection_data.service.retrigger_watchdog import InspectionRet
 from app.modules.network.service.wifi_switch_service import WifiSwitchService
 from app.modules.feishu.service.feishu_auth_resolver import configure_feishu_auth_source
 from app.modules.report_pipeline.service.job_service import JobService
+from app.modules.internal_bridge_http.service.alarm_relay import AlarmRelay
 from app.modules.shared_bridge.service.shared_bridge_runtime_service import SharedBridgeRuntimeService
 from app.modules.report_pipeline.service.shared_bridge_waiting_job_helper import is_scheduled_day_metric_single
 from app.modules.shared_bridge.service.bridge_status_presenter import (
@@ -206,6 +207,7 @@ class AppContainer:
     external_scheduler_autostart_runtime_state: Dict[str, Any] = field(default_factory=dict)
     _system_log_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _system_log_next_id: int = 0
+    alarm_relay: AlarmRelay = field(default_factory=AlarmRelay, init=False, repr=False)
 
     def _configured_deployment_snapshot(self) -> Dict[str, Any]:
         common = self.config.get("common", {}) if isinstance(self.config, dict) else {}
@@ -2534,6 +2536,8 @@ class AppContainer:
             self.start_alert_log_uploader(source=source)
         _report_progress("starting_shared_bridge")
         self.start_shared_bridge(source=source)
+        if role_mode == "external":
+            self.alarm_relay.start(self)
         _report_progress("runtime_services_started")
         return {
             "ok": True,
@@ -2692,6 +2696,7 @@ class AppContainer:
             return {"ok": False, "changed": False, "saved": [], "error": str(exc)}
 
     def stop_role_runtime_services(self, source: str = "退出当前系统") -> Dict[str, Any]:
+        self.alarm_relay.stop()
         role_mode = str(self.deployment_snapshot().get("role_mode", "") or "").strip().lower()
         results: Dict[str, Any] = {}
         cancelled_jobs: list[str] = []

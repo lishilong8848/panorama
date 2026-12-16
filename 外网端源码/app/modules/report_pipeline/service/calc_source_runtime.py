@@ -158,7 +158,8 @@ def _business_day_data_columns(
         filtered = [col for col, parsed in parsed_by_col.items() if start_dt <= parsed <= boundary_dt]
         if not filtered:
             raise ValueError(f"源文件未找到业务日时间列: {business_date_text} 00:00~次日00:00")
-        return filtered
+        # 累计电度翻转需按时间先后识别，不能依赖源表列的排列顺序。
+        return sorted(filtered, key=parsed_by_col.__getitem__)
     if len(parsed_by_col) < 2:
         return columns
     first_col = min(parsed_by_col)
