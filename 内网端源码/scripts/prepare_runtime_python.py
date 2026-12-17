@@ -220,6 +220,49 @@ def check_offline():
     print("离线检查通过，已核对依赖", result["checked"], "项，临时安装 0 项。")
 
 
+def prepare_offline_wheels(root, rows):
+    import hashlib
+
+    cache = root / "offline-wheels"
+    requirements = [f"{row['package']}=={row['version']}" for row in rows]
+    receipt = cache / "manifest.json"
+    try:
+        saved = json.loads(receipt.read_text(encoding="utf8"))
+        files = {}
+        for wheel in cache.glob("*.whl"):
+            with wheel.open("rb") as stream:
+                files[wheel.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if files and saved == {"requirements": requirements, "files": files}:
+            return
+    except (OSError, ValueError):
+        pass
+    print("[离线补齐] 正在准备可随运行时复制的依赖安装包", flush=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix="wheels-") as work:
+        staged = Path(work) / "offline-wheels"
+        staged.mkdir()
+        run(root, "-m", "pip", "--isolated", "--disable-pip-version-check", "download",
+            "--only-binary=:all:", "--index-url", "https://pypi.org/simple",
+            "--dest", str(staged), *requirements)
+        files = {}
+        for wheel in staged.glob("*.whl"):
+            with wheel.open("rb") as stream:
+                files[wheel.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if not files:
+            raise RuntimeError("未取得离线依赖安装包。")
+        (staged / "manifest.json").write_text(
+            json.dumps({"requirements": requirements, "files": files}), encoding="utf8"
+        )
+        old = Path(work) / "previous"
+        if cache.exists():
+            cache.rename(old)
+        try:
+            staged.rename(cache)
+        except OSError:
+            if old.exists():
+                old.rename(cache)
+            raise
+
+
 def verify(root):
     run(root, "-m", "pip", "--disable-pip-version-check", "check", offline=True)
     run(root, str(Path(__file__).resolve()), "--verify-offline", offline=True)
@@ -277,6 +320,7 @@ def prepare_runtime_python(
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 log(f"[检查] 现有运行时未通过校验，将准备替换环境：{exc}")
             else:
+                prepare_offline_wheels(target, rows)
                 log("[复用] 现有运行时已通过离线检查，直接使用。")
                 return {**result, "reused": True}
         if not clear_target:
@@ -288,7 +332,8 @@ def prepare_runtime_python(
         log("[1/4] 准备独立 Python 标准库")
         copy_python(source, stage)
         run(stage, "-m", "ensurepip", "--upgrade")
-        log("[2/4] 按锁定版本联网安装全部依赖")
+        log("[2/4] 准备离线安装包并安装全部依赖")
+        prepare_offline_wheels(stage, rows)
         requirements = [r["package"] + "==" + r["version"] for r in rows]
         run(
             stage,
@@ -300,8 +345,9 @@ def prepare_runtime_python(
             "--only-binary=:all:",
             "--no-compile",
             "--no-warn-script-location",
-            "--index-url",
-            "https://pypi.org/simple",
+            "--no-index",
+            "--find-links",
+            str(stage / "offline-wheels"),
             *requirements,
         )
         log("[3/4] 准备随包 Chromium 浏览器")

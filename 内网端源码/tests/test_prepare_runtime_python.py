@@ -38,6 +38,7 @@ def test_verified_replacement(roots, failure, monkeypatch):
     runner = Mock()
     monkeypatch.setattr(prep, "run", runner)
     monkeypatch.setattr(prep, "prepare_browser", Mock())
+    monkeypatch.setattr(prep, "prepare_offline_wheels", Mock())
 
     def check(path):
         if (path / "python.exe").read_bytes() == b"old":
@@ -95,6 +96,8 @@ def test_healthy_runtime_is_verified_and_reused(roots, monkeypatch):
     verify = Mock()
     install = Mock(side_effect=AssertionError("no rebuild or package downloads"))
     monkeypatch.setattr(prep, "verify", verify)
+    cache = Mock()
+    monkeypatch.setattr(prep, "prepare_offline_wheels", cache)
     monkeypatch.setattr(prep, "copy_python", install)
     monkeypatch.setattr(prep, "run", install)
 
@@ -105,7 +108,31 @@ def test_healthy_runtime_is_verified_and_reused(roots, monkeypatch):
             clear_target=allow_replacement,
         )
         assert result["reused"]
-    assert verify.call_count == 2
+    assert verify.call_count == cache.call_count == 2
     install.assert_not_called()
     assert (target / "python.exe").read_bytes() == b"old"
     assert list(target.parent.iterdir()) == [target]
+
+
+def test_prepared_runtime_reinstalls_only_from_bundled_wheels(tmp_path):
+    from app.modules.updater.service.runtime_dependency_sync_service import (
+        RuntimeDependencySyncService,
+    )
+
+    root = tmp_path / "python"
+    wheels = root / "offline-wheels"
+    wheels.mkdir(parents=True)
+    (root / ".qjpt_runtime.json").touch()
+    service = RuntimeDependencySyncService(python_executable=str(root / "python.exe"))
+    service._run_pip = Mock(return_value=(True, ""))
+
+    with pytest.raises(RuntimeError, match="离线安装包未带齐"):
+        service._install_package("cryptography", "45.0.3")
+    service._run_pip.assert_not_called()
+
+    (wheels / "manifest.json").touch()
+    service._install_package("cryptography", "45.0.3")
+    args = service._run_pip.call_args.args[0]
+    assert "--no-index" in args and "--force-reinstall" in args
+    assert args[args.index("--find-links") + 1] == str(wheels)
+    assert args[-1] == "cryptography==45.0.3"

@@ -145,12 +145,19 @@ class RuntimeDependencySyncService:
                 "target = sys.argv[1]\n"
                 "try:\n"
                 "    importlib.import_module(target)\n"
-                "except Exception:\n"
+                "    if target == 'cryptography':\n"
+                "        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey\n"
+                "        X25519PrivateKey.generate()\n"
+                "except Exception as exc:\n"
+                "    print(f\u0027{type(exc).__name__}: {exc}\u0027, file=sys.stderr)\n"
                 "    raise SystemExit(1)\n"
                 "raise SystemExit(0)\n"
             ),
             target,
         )
+        if probe.returncode != 0 and probe.stderr:
+            reason = probe.stderr.strip().splitlines()[-1]
+            self._log(f"导入失败 {target}: {reason[:320]}")
         return probe.returncode == 0
 
     def _installed_version(self, package: str) -> str:
@@ -298,7 +305,24 @@ class RuntimeDependencySyncService:
     def _install_package(self, package: str, version: str = "") -> None:
         requirement = f"{package}=={version}" if version else package
         self._log(f"开始安装依赖: {requirement}")
-        ok, detail = self._run_pip(["install", "--disable-pip-version-check", "--upgrade", requirement])
+        runtime = Path(self.python_executable).resolve().parent
+        wheels = runtime / "offline-wheels"
+        if (runtime / ".qjpt_runtime.json").is_file() or wheels.is_dir():
+            if not (wheels / "manifest.json").is_file():
+                raise RuntimeError(
+                    f"本机运行时缺少可用依赖 {requirement}，且离线安装包未带齐。"
+                    "请在联网电脑重新运行准备运行时.bat，复制校验通过的完整 runtime 目录。"
+                )
+            args = ["--isolated", "install", "--disable-pip-version-check", "--no-index",
+                    "--only-binary=:all:", "--find-links", str(wheels), "--force-reinstall",
+                    requirement]
+            ok, detail = self._run_pip(args)
+            if not ok:
+                raise RuntimeError(
+                    f"随包离线修复失败 {requirement}: {self._extract_failure_reason(detail)}"
+                )
+        else:
+            ok, detail = self._run_pip(["install", "--disable-pip-version-check", "--upgrade", requirement])
         if not ok:
             raise RuntimeError(self._format_install_failure(requirement, detail))
         importlib.invalidate_caches()
