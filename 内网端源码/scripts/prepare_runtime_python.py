@@ -2,35 +2,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import runpy
 import shutil
+import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
+import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGET_ROOT = PROJECT_ROOT / "runtime" / "python"
 RUNTIME_META_FILENAME = ".qjpt_runtime.json"
-IGNORED_DIR_NAMES = {
-    "__pycache__",
-    ".git",
-    ".pytest_cache",
-}
-IGNORED_FILE_SUFFIXES = {
-    ".pyc",
-    ".pyo",
-}
-IGNORED_FILE_NAMES = {
-    "pyvenv.cfg",
-}
-
-
-@dataclass(frozen=True)
-class CopyPlanItem:
-    source: Path
-    target: Path
 
 
 def _normalize_runtime_root(raw: Path) -> Path:
@@ -43,8 +29,11 @@ def _normalize_runtime_root(raw: Path) -> Path:
 
 
 def _looks_like_runtime_root(path: Path) -> bool:
-    return path.exists() and path.is_dir() and (path / "Lib").is_dir() and any(
-        (path / candidate).exists() for candidate in ("python.exe", "python")
+    return (
+        path.exists()
+        and path.is_dir()
+        and (path / "Lib").is_dir()
+        and any((path / candidate).exists() for candidate in ("python.exe", "python"))
     )
 
 
@@ -70,38 +59,170 @@ def resolve_source_runtime_root(explicit: str | None = None) -> Path:
     raise RuntimeError(f"未找到可复制的 Python 运行时目录。已尝试: {joined}")
 
 
-def _iter_runtime_copy_plan(source_root: Path, target_root: Path) -> Iterable[CopyPlanItem]:
-    for path in sorted(source_root.rglob("*")):
-        if not path.exists():
-            continue
-        relative = path.relative_to(source_root)
-        if not relative.parts:
-            continue
-        if any(part in IGNORED_DIR_NAMES for part in relative.parts):
-            continue
-        if path.is_file():
-            if path.name in IGNORED_FILE_NAMES:
-                continue
-            if path.suffix.lower() in IGNORED_FILE_SUFFIXES:
-                continue
-        yield CopyPlanItem(source=path, target=target_root / relative)
-
-
-def _write_runtime_meta(source_root: Path, target_root: Path, *, dry_run: bool) -> dict[str, str]:
-    payload = {
-        "prepared_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "source_root": str(source_root),
-        "target_root": str(target_root),
-        "python_version": sys.version.split()[0],
-        "python_executable": str(Path(sys.executable).resolve()),
-        "base_prefix": str(Path(sys.base_prefix).resolve()),
-    }
-    if not dry_run:
-        (target_root / RUNTIME_META_FILENAME).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+def packages():
+    specs = runpy.run_path(str(PROJECT_ROOT / "app/shared/runtime_dependency_spec.py"))
+    required = specs["normalized_runtime_dependency_specs"]()
+    rows = json.loads(
+        (PROJECT_ROOT / "runtime_dependency_lock.json").read_text(encoding="utf-8-sig")
+    )["packages"]
+    versions = {}
+    for row in rows:
+        name, version = row["package"], row["version"]
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name)
+            or not re.fullmatch(r"[0-9][a-zA-Z0-9.]+", version)
+            or name in versions
+        ):
+            raise ValueError(f"依赖锁条目重复或无效: {name}")
+        versions[name] = version
+    imports = {r["package"]: r["import_name"] for r in rows}
+    if not required or any(
+        imports.get(item["package"]) != item["import_name"] for item in required
+    ):
+        raise ValueError(
+            "依赖锁与内网端要求不一致，请先核对 runtime_dependency_lock.json"
         )
-    return payload
+    return rows
+
+
+def copy_python(source, stage):
+    for path in source.iterdir():
+        if path.is_file() and (
+            path.name.lower() in {"python.exe", "pythonw.exe", "license.txt"}
+            or re.fullmatch(
+                r"(python\d+|vcruntime[\d_]+)\.dll", path.name, re.IGNORECASE
+            )
+        ):
+            shutil.copy2(path, stage / path.name)
+    for name in ("Lib", "DLLs", "tcl"):
+        if name == "tcl" and not (source / name).is_dir():
+            continue
+        shutil.copytree(
+            source / name,
+            stage / name,
+            ignore=shutil.ignore_patterns(
+                "site-packages",
+                "test",
+                "__pycache__",
+                "*.pyc",
+                "*.pyo",
+                "sitecustomize.py",
+                "usercustomize.py",
+            ),
+        )
+
+
+def run(root, *args, offline=False):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("PYTHON", "PIP_"))
+    }
+    env.update(
+        PYTHONNOUSERSITE="1",
+        PYTHONUTF8="1",
+        PIP_CONFIG_FILE=os.devnull,
+        PLAYWRIGHT_BROWSERS_PATH=str(root / "ms-playwright"),
+        NODE_NO_WARNINGS="1",
+    )
+    if offline:
+        env.update(PIP_NO_INDEX="1", PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1")
+    subprocess.run(
+        [str(root / "python.exe"), "-I", "-X", "utf8", "-B", *args],
+        env=env,
+        cwd=root,
+        check=True,
+        timeout=900,
+    )
+
+
+def prepare_browser(root):
+    # Copy only the versions expected by this Playwright driver. Its installer
+    # supplies missing executables without relying on a target user's cache.
+    cache = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ms-playwright"
+    manifest = root / "Lib/site-packages/playwright/driver/package/browsers.json"
+    for browser in json.loads(manifest.read_text(encoding="utf8"))["browsers"]:
+        if browser["name"] not in {
+            "chromium",
+            "chromium-headless-shell",
+            "ffmpeg",
+            "winldd",
+        }:
+            continue
+        name = browser["name"].replace("-", "_") + "-" + browser["revision"]
+        if (cache / name / "INSTALLATION_COMPLETE").is_file():
+            shutil.copytree(cache / name, root / "ms-playwright" / name)
+    run(root, "-m", "playwright", "install", "chromium")
+
+
+def check_offline():
+    import encodings
+    import importlib
+    import importlib.metadata as md
+    import sqlite3  # noqa: F401
+    import ssl  # noqa: F401
+
+    root = Path.cwd().resolve()
+    project = PROJECT_ROOT
+    if Path(sys.prefix).resolve() != root or not Path(
+        encodings.__file__
+    ).resolve().is_relative_to(root):
+        raise RuntimeError("未使用随包标准库")
+    rows = json.loads(
+        (project / "runtime_dependency_lock.json").read_text(encoding="utf-8-sig")
+    )["packages"]
+    for row in rows:
+        module = importlib.import_module(row["import_name"])
+        if md.version(row["package"]) != row["version"] or not Path(
+            module.__file__
+        ).resolve().is_relative_to(root):
+            raise RuntimeError("依赖版本或路径不符: " + row["package"])
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: F401
+    from PIL import Image  # noqa: F401
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).is_file():
+            raise RuntimeError("缺少 Chromium")
+        browser = p.chromium.launch(
+            headless=True, args=["--disable-background-networking"]
+        )
+        try:
+            page = browser.new_page(offline=True)
+            page.set_content("<title>offline</title>")
+            if page.title() != "offline":
+                raise RuntimeError("离线浏览器检查失败")
+        finally:
+            browser.close()
+    sys.path.insert(0, str(project))
+    from app.bootstrap.app_factory import create_app  # noqa: F401
+    from app.bootstrap.container import _resolve_frontend_runtime
+    from app.modules.internal_bridge_http.service import alarm_device  # noqa: F401
+    from app.modules.updater.service.runtime_dependency_sync_service import (
+        RuntimeDependencySyncService,
+    )
+    from main_internal import main  # noqa: F401
+    from pipeline_utils import load_download_module
+
+    _resolve_frontend_runtime()
+    load_download_module(project / "下载动环表格.py")
+    service = RuntimeDependencySyncService(
+        app_dir=project, runtime_state_root=str(root / "check-temp")
+    )
+
+    def missing(*args, **kwargs):
+        raise RuntimeError("离线启动仍需安装依赖")
+
+    service._install_package = missing
+    result = service.ensure_startup_dependencies()
+    if result["installed"] or result["checked"] != len(rows):
+        raise RuntimeError("启动依赖核对未通过")
+    print("离线检查通过，已核对依赖", result["checked"], "项，临时安装 0 项。")
+
+
+def verify(root):
+    run(root, "-m", "pip", "--disable-pip-version-check", "check", offline=True)
+    run(root, str(Path(__file__).resolve()), "--verify-offline", offline=True)
 
 
 def prepare_runtime_python(
@@ -111,50 +232,116 @@ def prepare_runtime_python(
     clear_target: bool = False,
     dry_run: bool = False,
     emit_log: Callable[[str], None] | None = None,
-) -> dict[str, object]:
+):
     log = emit_log or (lambda text: print(text, flush=True))
-    source_root = _normalize_runtime_root(source_root)
-    target_root = target_root.expanduser().resolve()
-    if source_root == target_root:
-        raise RuntimeError("运行时源目录与目标目录不能相同。")
-    if source_root in target_root.parents:
-        raise RuntimeError("目标目录不能位于源运行时目录内部。")
-    if not _looks_like_runtime_root(source_root):
-        raise RuntimeError(f"无效的 Python 运行时目录: {source_root}")
-
-    if target_root.exists() and clear_target:
-        log(f"[运行时准备] 清理旧目录: {target_root}")
-        if not dry_run:
-            shutil.rmtree(target_root, ignore_errors=False)
-    if not dry_run:
-        target_root.mkdir(parents=True, exist_ok=True)
-
-    copied_files = 0
-    copied_dirs = 0
-    for item in _iter_runtime_copy_plan(source_root, target_root):
-        if item.source.is_dir():
-            copied_dirs += 1
-            if not dry_run:
-                item.target.mkdir(parents=True, exist_ok=True)
-            continue
-        copied_files += 1
-        if not dry_run:
-            item.target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item.source, item.target)
-
-    meta = _write_runtime_meta(source_root, target_root, dry_run=dry_run)
-    return {
-        "source_root": str(source_root),
-        "target_root": str(target_root),
-        "copied_files": copied_files,
-        "copied_dirs": copied_dirs,
+    source = _normalize_runtime_root(source_root)
+    target = target_root.expanduser().resolve()
+    if (
+        not _looks_like_runtime_root(source)
+        or source.is_relative_to(target)
+        or target.is_relative_to(source)
+        or PROJECT_ROOT.is_relative_to(target)
+        or target_root.is_symlink()
+        or getattr(target_root, "is_junction", lambda: False)()
+    ):
+        raise RuntimeError("源或目标运行时目录无效，禁止覆盖或嵌套。")
+    for name in (
+        "启动程序.bat",
+        "_base_launcher.bat",
+        "portable_launcher.py",
+        "main_internal.py",
+        "main.py",
+        "下载动环表格.py",
+    ):
+        if not (PROJECT_ROOT / name).is_file():
+            raise FileNotFoundError(f"缺少内网端启动文件: {name}")
+    rows = packages()
+    if (
+        not dry_run
+        and target.exists()
+        and (
+            not clear_target
+            or not target.is_dir()
+            or (any(target.iterdir()) and not (target / "python.exe").is_file())
+        )
+    ):
+        raise RuntimeError("目标目录已存在且未允许重建，或不是可识别的运行时。")
+    result = {
+        "source_root": str(source),
+        "target_root": str(target),
         "dry_run": dry_run,
-        "metadata": meta,
+        "packages": len(rows),
     }
+    if dry_run:
+        return result
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix="qjpt-build-") as temp:
+        stage = Path(temp) / "python"
+        stage.mkdir()
+        log("[1/4] 准备独立 Python 标准库")
+        copy_python(source, stage)
+        run(stage, "-m", "ensurepip", "--upgrade")
+        log("[2/4] 按锁定版本联网安装全部依赖")
+        requirements = [r["package"] + "==" + r["version"] for r in rows]
+        run(
+            stage,
+            "-m",
+            "pip",
+            "--isolated",
+            "--disable-pip-version-check",
+            "install",
+            "--only-binary=:all:",
+            "--no-compile",
+            "--no-warn-script-location",
+            "--index-url",
+            "https://pypi.org/simple",
+            *requirements,
+        )
+        log("[3/4] 准备随包 Chromium 浏览器")
+        prepare_browser(stage)
+        log("[4/4] 校验依赖、启动模块和离线浏览器")
+        verify(stage)
+        (stage / RUNTIME_META_FILENAME).write_text(
+            json.dumps(
+                {
+                    "prepared_at": datetime.now()
+                    .astimezone()
+                    .isoformat(timespec="seconds"),
+                    "packages": rows,
+                    "offline_verified": True,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf8",
+        )
+        backup = None
+        if target.exists():
+            parent = (
+                PROJECT_ROOT.parent / ".runtime"
+                if target == DEFAULT_TARGET_ROOT
+                else target.parent
+            )
+            parent.mkdir(parents=True, exist_ok=True)
+            backup = parent / ("qjpt-runtime-backup-" + uuid.uuid4().hex)
+            log("旧环境备份位置: " + str(backup))
+            target.rename(backup)
+        try:
+            stage.rename(target)
+            verify(target)
+        except BaseException:
+            if target.exists() and not stage.exists():
+                target.rename(stage)
+            if backup:
+                backup.rename(target)
+            raise
+    return result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="为源码直跑项目准备可随项目目录分发的 runtime/python 运行时")
+    parser = argparse.ArgumentParser(
+        description="为源码直跑项目准备可随项目目录分发的 runtime/python 运行时"
+    )
     parser.add_argument(
         "--source-root",
         default="",
@@ -168,7 +355,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--clear",
         action="store_true",
-        help="复制前先清空目标目录",
+        help="校验通过后备份并替换旧运行时",
     )
     parser.add_argument(
         "--dry-run",
@@ -192,15 +379,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         "[运行时准备] 完成: "
-        f"copied_dirs={result['copied_dirs']}, copied_files={result['copied_files']}, dry_run={result['dry_run']}",
+        f"packages={result['packages']}, dry_run={result['dry_run']}",
         flush=True,
     )
     if bool(args.dry_run):
         print("[运行时准备] 当前为 dry-run，未实际写入文件。", flush=True)
     else:
-        print("[运行时准备] 现在可以把整个项目目录连同 runtime/python 一起发给用户。", flush=True)
+        print("[OK] 离线环境准备并校验通过。请连同上方目标目录一起复制。", flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        if sys.argv[1:] == ["--verify-offline"]:
+            check_offline()
+        else:
+            raise SystemExit(main())
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(
+            f"[失败] {exc}\n请检查网络、磁盘空间和运行时文件是否被占用。请勿分发未通过校验的目录。",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)

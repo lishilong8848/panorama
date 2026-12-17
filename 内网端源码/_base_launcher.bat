@@ -42,6 +42,7 @@ if defined QJPT_PREPARE_PYTHON_EXE (
 )
 
 :try_venv
+if exist "runtime\python\.qjpt_runtime.json" if exist "runtime\python\ms-playwright\" goto try_prepared
 if exist ".venv\Scripts\python.exe" (
     "%CD%\.venv\Scripts\python.exe" -c "%PYTHON_HEALTH_PROBE%" >nul 2>nul
     if not errorlevel 1 (
@@ -52,12 +53,19 @@ if exist ".venv\Scripts\python.exe" (
     echo [WARN] Ignoring broken project .venv Python: %CD%\.venv\Scripts\python.exe
 )
 
+:try_prepared
 if exist "runtime\python\python.exe" (
     set "EMBEDDED_RUNTIME_PRESENT=1"
-    "%CD%\runtime\python\python.exe" -c "%PYTHON_HEALTH_PROBE%" >nul 2>nul
+    "%CD%\runtime\python\python.exe" -I -c "%PYTHON_HEALTH_PROBE%" >nul 2>nul
     if not errorlevel 1 (
         set "PYTHON_EXE=%CD%\runtime\python\python.exe"
         set "PYTHON_DESC=embedded runtime"
+        if exist "runtime\python\ms-playwright\" (
+            set "PLAYWRIGHT_BROWSERS_PATH=%CD%\runtime\python\ms-playwright"
+            set "PYTHONNOUSERSITE=1"
+            set "PYTHONHOME="
+            set "PYTHONPATH="
+        )
         goto run_main
     )
     set "EMBEDDED_RUNTIME_BROKEN=1"

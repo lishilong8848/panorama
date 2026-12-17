@@ -1,5 +1,9 @@
 @echo off
 setlocal EnableExtensions
+set "PYTHONUTF8=1"
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "PYTHONNOUSERSITE=1"
 pushd "%~dp0" || (
     echo [ERROR] Cannot enter project directory: %~dp0
     if /i not "%QJPT_NO_PAUSE%"=="1" pause
@@ -28,11 +32,14 @@ if defined QJPT_PREPARE_PYTHON_EXE (
 :try_venv
 
 if exist ".venv\Scripts\python.exe" (
+    "%CD%\.venv\Scripts\python.exe" -c "%PYTHON_HEALTH_PROBE%" >nul 2>nul
+    if errorlevel 1 goto try_path_python
     set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
     set "PYTHON_DESC=.venv"
     goto run_script
 )
 
+:try_path_python
 where python >nul 2>nul
 if errorlevel 1 goto try_registry_python
 python -c "%PYTHON_HEALTH_PROBE%" >nul 2>nul
@@ -100,18 +107,19 @@ goto fail_exit
 :run_script
 if defined USE_PY_LAUNCHER goto run_with_py_launcher
 echo [INFO] Using Python executable (%PYTHON_DESC%): %PYTHON_EXE%
-"%PYTHON_EXE%" -u "scripts\prepare_runtime_python.py" --clear %*
+"%PYTHON_EXE%" -I -X utf8 -u "scripts\prepare_runtime_python.py" --clear %*
 goto finish
 
 :run_with_py_launcher
 echo [INFO] Using Python launcher: py -3
-py -3 -u "scripts\prepare_runtime_python.py" --clear %*
+py -3 -I -X utf8 -u "scripts\prepare_runtime_python.py" --clear %*
 goto finish
 
 :finish
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 echo [INFO] Runtime prepare exited with code %EXIT_CODE%.
+if not "%EXIT_CODE%"=="0" echo [FAILED] Do not copy the folder. Check errors above.
 if /i not "%QJPT_NO_PAUSE%"=="1" pause
 popd >nul 2>nul
 endlocal & exit /b %EXIT_CODE%
