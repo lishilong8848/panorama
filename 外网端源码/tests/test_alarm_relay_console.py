@@ -115,18 +115,57 @@ def test_external_save_pair_approve_and_toggle_without_env(tmp_path, monkeypatch
             store.put_document("alarm_auto","settings",{"enabled":True})
             enabled = console.put(ENDPOINT,json={**settings,"enabled":True,"revision":saved["revision"]},headers=HEADERS).json()
             assert enabled["enabled"]
-            eventually(lambda: state()["pair_state"] == "internal_unavailable")
+            eventually(lambda: state()["internal_state"] == "bridge_missing")
+            assert state()["pair_state"] == "paired" and state()["last_verified_at"]
             load_internal.assert_not_called()
             outer.state.container.runtime_config["internal_bridge_http"]["enabled"] = True
             eventually(lambda: load_internal.call_count)
+            # Real signed Lighthouse handshake, then failures from the other host.
+            client = Mock(base_url=base)
+            load_internal.return_value = client
+            from app.modules.internal_bridge_http.service.alarm_device import Device
+            from app.modules.internal_bridge_http.service.alarm_transport import AlarmHttpError
+            internal = Device("internal", tmp_path)
+            transport = alarm_relay.alarm_request
+            def request(url, path, headers):
+                if path.endswith("/alarm-snapshots/peer"):
+                    return internal.public.encode(), ""
+                return transport(url, path, headers)
+
+            monkeypatch.setattr(alarm_relay, "alarm_request", request)
+            for exc, label in ((TimeoutError(), "timeout"), (AlarmHttpError(403), "denied"),
+                               (PermissionError(), "identity_changed")):
+                client.alarm_snapshots.side_effect = exc
+                eventually(lambda: state()["internal_state"] == label)
+                assert state()["pair_state"] == "paired"
+                assert state()["last_forwarded_at"] is None
+            client.alarm_snapshots.side_effect = None
+            client.alarm_snapshots.return_value = []
+            eventually(lambda: state()["internal_state"] == "empty")
+            assert state()["pair_state"] == "paired"
+
+            # A bad Lighthouse proof must not inherit a previously trusted status or pull data.
+            def invalid_proof(url, path, headers):
+                data, sig = request(url,path,headers)
+                return data, "invalid" if sig else sig
+            monkeypatch.setattr(alarm_relay, "alarm_request", invalid_proof)
+            eventually(lambda: state()["pair_state"] == "unverified")
+            assert state()["internal_state"] == "waiting" and state()["last_verified_at"]
+            pulls = client.alarm_snapshots.call_count
+            time.sleep(1.2)
+            assert client.alarm_snapshots.call_count == pulls
+            monkeypatch.setattr(alarm_relay, "alarm_request", request)
+            eventually(lambda: state()["pair_state"] == "paired" and state()["internal_state"] == "empty")
             disabled = console.put(ENDPOINT,json={**settings,"enabled":False,"revision":enabled["revision"]},headers=HEADERS).json()
-            assert not disabled["enabled"]
+            assert not disabled["enabled"] and disabled["internal_state"] == "off"
             calls_after_disable = load_internal.call_count
             time.sleep(1.25)
             assert load_internal.call_count == calls_after_disable
             assert AlarmRelay(settings_file).console_status(outer.state.container)["revision"] == disabled["revision"]
             assert state()["fingerprint"] == before["fingerprint"]
             assert store.get_document("alarm_auto","scope:A") is None
+            changed = console.put(ENDPOINT,json={"revision":disabled["revision"],"address":"","enabled":False},headers=HEADERS).json()
+            assert changed["pair_state"] == "not_requested" and changed["last_verified_at"] is None
     finally:
         relay.stop()
         store.shutdown_write_worker()

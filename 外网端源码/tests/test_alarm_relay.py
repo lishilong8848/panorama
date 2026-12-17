@@ -393,3 +393,21 @@ def test_role_scheduler_disconnect_and_latest_only_after_reconnect(peer, monkeyp
     container.start_alarm_event_upload_scheduler.assert_not_called()
     assert "告警联动" in str(container.add_system_log.call_args_list)
     assert peer.key.hex() not in str(container.add_system_log.call_args_list)
+
+@pytest.mark.parametrize("status,detail,expected", [
+    (403, "当前不接受设备配对", "collector_unready"),
+    (403, "请为告警联动指定唯一的外网端地址", "relay_ip_missing"),
+    (403, "当前客户端 IP 不允许调用内网桥接接口", "ip_denied"),
+    (503, "内网端 HTTP 桥接未启用", "bridge_off"),
+    (403, "other peer detail", "denied"),
+    (403, [{"msg":"other peer detail"}], "denied"),
+])
+def test_internal_failure_codes_are_bounded_and_private(status, detail, expected):
+    response = Mock(status=status)
+    response.read.return_value = json.dumps({"detail":detail}).encode()
+    error = alarm_transport.AlarmHttpError.from_response(alarm_transport.PULL_PATH+"/peer", response)
+    response.read.assert_called_once_with(1024)
+    assert alarm_relay._failure(error) == expected
+    assert str(detail) not in str(error)
+    assert not alarm_transport.AlarmHttpError.from_response("/api/alarm-auto/peer", response).reason
+    response.read.assert_called_once_with(1024)

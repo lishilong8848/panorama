@@ -16,7 +16,7 @@ from pathlib import Path
 from app.shared.utils.runtime_temp_workspace import resolve_runtime_state_root
 from pipeline_utils import get_app_dir
 
-from app.modules.internal_bridge_http.service.alarm_transport import INGEST_PATH, PULL_PATH, MAX_AGE, alarm_request, target
+from app.modules.internal_bridge_http.service.alarm_transport import AlarmHttpError, INGEST_PATH, PULL_PATH, MAX_AGE, alarm_request, target
 from app.modules.internal_bridge_http.service.alarm_device import Device, fingerprint, manual_key, pairing_mac
 from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient
 from app.modules.internal_bridge_http.service.alarm_relay_settings import (
@@ -82,6 +82,16 @@ def send_snapshot(url: str, key: bytes, snapshot: dict, *, verify_receipt=False)
     return isinstance(receipt, dict) and receipt.get("ok") is True and "data" in receipt
 
 
+def _failure(exc):
+    if isinstance(exc, AlarmHttpError):
+        return exc.reason or {401: "denied", 403: "denied", 404: "not_found", 503: "unavailable"}.get(exc.status, "http_error")
+    if isinstance(exc, PermissionError):
+        return "identity_changed"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    return "unreachable" if isinstance(exc, OSError) else "unverified"
+
+
 class PairedRelay:
     """Pin each host independently. Do not read alarm data until the administrator has paired."""
     def __init__(self, device, url):
@@ -101,14 +111,6 @@ class PairedRelay:
         return self._servers[link][1:]
 
     def read(self, client=None, *, resolve_client=None):
-        try:
-            return self._read(client,resolve_client)
-        except Exception:
-            # Rediscover after a broken handshake. The persisted device bindings still apply.
-            self._servers.clear()
-            raise
-
-    def _read(self, client, resolve_client):
         key = self.probe()
         if key is None:
             return None
@@ -117,11 +119,18 @@ class PairedRelay:
         if client is None:
             self.wait_reason = "internal_unavailable"
             return None
-        source,pull = self._channel(client.base_url,'pull')
-        rows = client.alarm_snapshots(pull,self.device.public)
-        self.device.pin(source,'internal')
-        self.wait_reason = "paired"
-        return rows,key
+        return self.pull(client), key
+
+    def pull(self, client):
+        try:
+            source, pull = self._channel(client.base_url, 'pull')
+            rows = client.alarm_snapshots(pull, self.device.public)
+            self.device.pin(source, 'internal')
+            return rows
+        except Exception:
+            # 内网重连仅重新发现内网设备，保留灯塔的独立握手和两端身份约束。
+            self._servers.pop("pull", None)
+            raise
 
     def probe(self):
         try:
@@ -168,6 +177,8 @@ class AlarmRelay:
         self._last_probe = float("-inf")
         self._pair_state = "not_requested"
         self._last_checked = None
+        self._last_verified = None
+        self._internal_state = "waiting"
         self._restart_requested = False
 
     def _path(self, container):
@@ -208,6 +219,10 @@ class AlarmRelay:
             return dict(
                 address=settings.address, enabled=settings.enabled, revision=settings.revision,
                 fingerprint=code, mode=mode, pair_state=state, last_checked_at=self._last_checked,
+                last_verified_at=self._last_verified,
+                internal_state=self._internal_state if settings.enabled else "off",
+                last_forwarded_at=max((item["last_success_at"] or 0 for item in self._status.values()), default=0) or None,
+                failed_scopes=sorted(scope for scope,item in self._status.items() if item["last_error"] in {"timeout", "ingest_failed", "invalid_receipt"}),
             )
 
     def _current_revision(self, container, revision):
@@ -227,7 +242,9 @@ class AlarmRelay:
             self._settings = new
             self._invalid_settings = False
             self._pair_until = 0.0
+            self._internal_state = "waiting"
             if address != before.address:
+                self._last_verified = None
                 self._paired = None
                 self._seen.clear()
                 self._status.clear()
@@ -253,6 +270,7 @@ class AlarmRelay:
                 raise ValueError("外网端运行账号的设备身份暂不可用。") from None
             self._pair_until = time.monotonic() + 120
             self._pair_state = "connecting"
+            self._internal_state = "waiting"
             self._ensure_worker(container)
             self._wake.set()
             return self.console_status(container)
@@ -369,52 +387,65 @@ class AlarmRelay:
                 if delay > 0:
                     self._wake.wait(delay)
                     continue
-                snapshots, signing_key = None, key
-                issue = ""
-                try:
-                    if paired:
-                        if settings.enabled:
-                            result = paired.read(resolve_client=lambda: self._internal_client(container)
-                                                 if self._still_enabled(container,settings.revision) else None)
-                            if result is not None:
-                                snapshots, signing_key = result
-                        else:
-                            paired.probe()
+                # 灯塔验签、内网取数和各楼推送回执独立判断。内网故障不能撤销已核验的配对。
+                signing_key, state = key, "legacy"
+                if paired:
+                    try:
+                        signing_key = paired.probe()
                         state = "pending" if paired.wait_reason == "pairing_pending" else paired.wait_reason
-                        issue = "" if state == "paired" else state
-                    else:
-                        state = "legacy"
+                    except Exception as exc:
+                        state = _failure(exc)
+                with self._lock:
+                    if settings.revision != self._settings.revision or self._stop.is_set():
+                        continue
+                    self._pair_state = state
+                    self._last_checked = int(time.time())
+                    if state in ("paired", "paused"):
+                        self._last_verified = self._last_checked
+                        self._pair_until = 0.0
+                    if signing_key is None:
+                        self._internal_state = "waiting"
+
+                snapshots, internal = None, "waiting"
+                if settings.enabled and signing_key is not None:
+                    try:
                         client = self._internal_client(container) if self._still_enabled(container,settings.revision) else None
                         if client is None:
-                            issue = "internal_unavailable"
+                            internal = "bridge_missing"
                         else:
-                            snapshots = client.alarm_snapshots(key)
-                except PermissionError:
-                    state = issue = "identity_changed"
-                except Exception:
-                    state = issue = "unreachable"
+                            snapshots = paired.pull(client) if paired else client.alarm_snapshots(signing_key)
+                            internal = "ready" if snapshots else "empty"
+                    except Exception as exc:
+                        internal = _failure(exc)
                 with self._lock:
-                    if settings.revision == self._settings.revision and not self._stop.is_set():
-                        self._pair_state = state
-                        self._last_checked = int(time.time())
-                        if state in ("paired", "paused", "internal_unavailable"):
-                            self._pair_until = 0.0
-                        if snapshots is not None and self._still_enabled(container,settings.revision):
-                            self._forward(container,source,settings.ingest_url,signing_key,snapshots,pool,pending,
-                                          revision=settings.revision,verify_receipt=bool(paired))
-                        if issue != last_issue:
-                            for scope in self.local_status():
-                                self._record(scope, {"pending":"pairing_pending","unreachable":"pull_failed"}.get(issue,issue))
+                    if settings.revision != self._settings.revision or self._stop.is_set():
+                        continue
+                    self._internal_state = internal
+                    issue = "" if state in ("paired", "legacy") else state
+                    if internal not in ("waiting", "ready", "empty"):
+                        issue = "internal_" + internal
+                    if snapshots is not None and self._still_enabled(container,settings.revision):
+                        self._forward(container,source,settings.ingest_url,signing_key,snapshots,pool,pending,
+                                      revision=settings.revision,verify_receipt=bool(paired))
+                    if issue != last_issue:
+                        if issue:
                             messages = {
                                 "pending":"等待灯塔管理员确认设备，暂不拉取快照",
                                 "paused":"灯塔已暂停告警接收，暂不拉取或转发快照",
-                                "internal_unavailable":"请开启内网 HTTP 桥并配置内网端地址",
-                                "identity_changed":"配对设备身份已变化，请管理员核对",
-                                "unreachable":"设备核对或采集失败，请核对局域网地址及桥接状态",
+                                "internal_bridge_missing":"请开启内网 HTTP 桥并配置内网端地址",
+                                "internal_denied":"内网端拒绝取数，请核对设备身份和时钟",
+                                "internal_collector_unready":"内网告警采集未就绪或沿用旧连接配置",
+                                "internal_relay_ip_missing":"请在内网端指定唯一可信的外网端 IP",
+                                "internal_ip_denied":"外网端 IP 未获内网 HTTP 桥授权",
+                                "internal_bridge_off":"内网端 HTTP 桥未开启",
+                                "internal_identity_changed":"内网端设备身份已变化，请管理员核对",
+                                "identity_changed":"灯塔设备身份已变化，请管理员核对",
                             }
-                            if issue:
-                                container.add_system_log(f"[告警联动] {messages[issue]}", suppress_alert_upload=True)
-                            last_issue = issue
+                            detail = messages.get(issue, "内网告警读取失败" if issue.startswith("internal_") else "灯塔连接核验失败")
+                            container.add_system_log(f"[告警联动] {detail} ({issue})", suppress_alert_upload=True)
+                            for scope in self.local_status():
+                                self._record(scope, {"pending":"pairing_pending","paused":"paused"}.get(issue,"pull_failed"))
+                        last_issue = issue
                 self._wake.wait(INTERVAL)
 
     def _forward(self, container, source, url, key, snapshots, pool, pending, *, revision=None, verify_receipt=False):

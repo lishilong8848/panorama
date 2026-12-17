@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import json
 import socket
 import time
 from urllib.parse import urlsplit
@@ -13,6 +14,30 @@ PULL_PATH = "/api/internal-bridge/alarm-snapshots"
 
 MAX_AGE = 15
 _LAN = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
+class AlarmHttpError(ValueError):
+    """Only fixed diagnostic codes leave the transport. Never expose the peer's body."""
+    def __init__(self, status: int, reason: str = ""):
+        super().__init__(f"告警联动 HTTP 返回异常 ({status})")
+        self.status = status
+        self.reason = reason
+
+    @classmethod
+    def from_response(cls, path, response):
+        reason = ""
+        if path in (PULL_PATH, PULL_PATH + "/peer") and response.status in (403, 503):
+            try:
+                detail = json.loads(response.read(1024)).get("detail")
+                reason = {
+                    (403, "当前不接受设备配对"): "collector_unready",
+                    (403, "请为告警联动指定唯一的外网端地址"): "relay_ip_missing",
+                    (403, "当前客户端 IP 不允许调用内网桥接接口"): "ip_denied",
+                    (503, "内网端 HTTP 桥接未启用"): "bridge_off",
+                }.get((response.status, detail), "")
+            except (ValueError, AttributeError, TypeError, OSError, http.client.HTTPException):
+                pass
+        return cls(response.status, reason)
 
 
 def _lan(host: str) -> bool:
@@ -50,7 +75,7 @@ def alarm_request(url: str, path: str, headers: dict, body: bytes | None = None,
         conn.request("GET" if body is None else "POST", path, body=body, headers=headers)
         with conn.getresponse() as response:
             if response.status != 200:
-                raise ValueError("告警联动 HTTP 返回异常")
+                raise AlarmHttpError.from_response(path, response)
             raw = response.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise ValueError("告警联动响应超限")
