@@ -40,6 +40,8 @@ def test_verified_replacement(roots, failure, monkeypatch):
     monkeypatch.setattr(prep, "prepare_browser", Mock())
 
     def check(path):
+        if (path / "python.exe").read_bytes() == b"old":
+            raise RuntimeError("old runtime needs repair")
         assert (path / "Lib" / "stdlib.py").exists()
         assert not (path / "Lib" / "site-packages" / "unrelated.py").exists()
         assert not (path / "my_data").exists()
@@ -86,3 +88,24 @@ def test_no_overlap_or_unrecognized_target(roots):
                 source_root=src, target_root=dest, clear_target=True
             )
     assert (target / "protected.txt").read_bytes() == b"old"
+
+
+def test_healthy_runtime_is_verified_and_reused(roots, monkeypatch):
+    source, target = roots
+    verify = Mock()
+    install = Mock(side_effect=AssertionError("no rebuild or package downloads"))
+    monkeypatch.setattr(prep, "verify", verify)
+    monkeypatch.setattr(prep, "copy_python", install)
+    monkeypatch.setattr(prep, "run", install)
+
+    for allow_replacement in (True, False):
+        result = prep.prepare_runtime_python(
+            source_root=source,
+            target_root=target,
+            clear_target=allow_replacement,
+        )
+        assert result["reused"]
+    assert verify.call_count == 2
+    install.assert_not_called()
+    assert (target / "python.exe").read_bytes() == b"old"
+    assert list(target.parent.iterdir()) == [target]

@@ -256,24 +256,31 @@ def prepare_runtime_python(
         if not (PROJECT_ROOT / name).is_file():
             raise FileNotFoundError(f"缺少内网端启动文件: {name}")
     rows = packages()
-    if (
-        not dry_run
-        and target.exists()
-        and (
-            not clear_target
-            or not target.is_dir()
-            or (any(target.iterdir()) and not (target / "python.exe").is_file())
-        )
-    ):
-        raise RuntimeError("目标目录已存在且未允许重建，或不是可识别的运行时。")
     result = {
         "source_root": str(source),
         "target_root": str(target),
         "dry_run": dry_run,
         "packages": len(rows),
+        "reused": False,
     }
     if dry_run:
         return result
+    if target.exists():
+        if not target.is_dir() or (
+            any(target.iterdir()) and not (target / "python.exe").is_file()
+        ):
+            raise RuntimeError("目标目录不是可识别的运行时。")
+        if (target / "python.exe").is_file():
+            log("[检查] 正在验证现有运行时和当前依赖清单")
+            try:
+                verify(target)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                log(f"[检查] 现有运行时未通过校验，将准备替换环境：{exc}")
+            else:
+                log("[复用] 现有运行时已通过离线检查，直接使用。")
+                return {**result, "reused": True}
+        if not clear_target:
+            raise RuntimeError("目标运行时需要修复，请使用 --clear 允许校验后替换。")
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix="qjpt-build-") as temp:
         stage = Path(temp) / "python"
@@ -355,7 +362,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--clear",
         action="store_true",
-        help="校验通过后备份并替换旧运行时",
+        help="现有环境校验失败时，允许在新环境通过校验后备份并替换",
     )
     parser.add_argument(
         "--dry-run",
