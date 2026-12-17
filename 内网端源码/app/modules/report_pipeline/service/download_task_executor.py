@@ -5,10 +5,12 @@ import copy
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 
 from playwright.async_api import async_playwright
+
 from app.shared.runtime.internal_download_browser_pool_runtime import (
     get_internal_download_browser_pool,
 )
 from app.modules.report_pipeline.service.download_site_worker import DownloadOutcome
+from pipeline_utils import chromium_launch_options
 
 
 def _resolve_used_url(site: Any) -> str:
@@ -205,12 +207,12 @@ async def run_download_tasks_by_building(
             launch_kwargs["channel"] = browser_channel
 
         try:
-            browser = await p.chromium.launch(**launch_kwargs)
+            browser = await p.chromium.launch(**chromium_launch_options(launch_kwargs, p.chromium.executable_path))
         except Exception as exc:  # noqa: BLE001
             if browser_channel:
                 print(f"[下载] 浏览器channel={browser_channel}启动失败，改为内置Chromium: {exc}")
                 launch_kwargs.pop("channel", None)
-                browser = await p.chromium.launch(**launch_kwargs)
+                browser = await p.chromium.launch(**chromium_launch_options(launch_kwargs, p.chromium.executable_path))
             else:
                 raise
 

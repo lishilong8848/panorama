@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Dict
 
 from playwright.async_api import APIRequestContext, Browser, BrowserContext, Page, Playwright, async_playwright
 
-from pipeline_utils import configure_playwright_environment
+from pipeline_utils import chromium_launch_options, configure_playwright_environment
 from app.shared.utils.playwright_page_reuse import (
     DEFAULT_REPORT_DEVICE_SCALE_FACTOR,
     apply_report_page_view,
@@ -989,7 +989,7 @@ class InternalDownloadBrowserPool:
         context: BrowserContext | None = None
         try:
             browser = await asyncio.wait_for(
-                self._playwright.chromium.launch(**launch_kwargs),
+                self._playwright.chromium.launch(**chromium_launch_options(launch_kwargs, self._playwright.chromium.executable_path)),
                 timeout=self.BROWSER_CREATE_TIMEOUT_SEC,
             )
         except Exception as exc:
@@ -997,7 +997,7 @@ class InternalDownloadBrowserPool:
                 launch_kwargs.pop("channel", None)
                 try:
                     browser = await asyncio.wait_for(
-                        self._playwright.chromium.launch(**launch_kwargs),
+                        self._playwright.chromium.launch(**chromium_launch_options(launch_kwargs, self._playwright.chromium.executable_path)),
                         timeout=self.BROWSER_CREATE_TIMEOUT_SEC,
                     )
                 except Exception as fallback_exc:

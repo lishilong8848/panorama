@@ -338,3 +338,33 @@ def configure_playwright_environment(config: Dict[str, Any] | None = None) -> Pa
         return None
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(path)
     return path
+
+
+def chromium_launch_options(options: Dict[str, Any], playwright_executable: str) -> Dict[str, Any]:
+    """Prefer the configured or cached browser, then a local Windows browser."""
+    if options.get("channel") or options.get("executable_path"):
+        return options
+
+    chromium = Path(playwright_executable)
+    if os.name != "nt" or chromium.parent.parent.name.rsplit("-", 1)[0] != "chromium":
+        return options
+
+    browser_root = chromium.parent.parent.parent
+    revision = chromium.parent.parent.name.rsplit("-", 1)[-1]
+    if options.get("headless"):
+        shell = browser_root / f"chromium_headless_shell-{revision}" / "chrome-win" / "headless_shell.exe"
+        if shell.is_file():
+            return options
+        if chromium.is_file():
+            return {**options, "channel": "chromium"}
+    elif chromium.is_file():
+        return options
+
+    for program in ("Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"):
+        for name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            folder = os.getenv(name)
+            if folder:
+                executable = Path(folder) / program
+                if executable.is_file():
+                    return {**options, "executable_path": str(executable)}
+    return options

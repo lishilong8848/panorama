@@ -11,7 +11,7 @@ pushd "%~dp0" || (
 )
 chcp 65001 >nul 2>nul
 
-echo [INFO] Preparing bundled Python runtime under runtime\python
+echo [INFO] Checking, preparing and compacting bundled offline Python
 echo [INFO] This is for developer machines before sending the project folder to users.
 
 if not exist "scripts\prepare_runtime_python.py" (
@@ -107,12 +107,12 @@ goto fail_exit
 :run_script
 if defined USE_PY_LAUNCHER goto run_with_py_launcher
 echo [INFO] Using Python executable (%PYTHON_DESC%): %PYTHON_EXE%
-"%PYTHON_EXE%" -I -X utf8 -u "scripts\prepare_runtime_python.py" --clear %*
+"%PYTHON_EXE%" -I -X utf8 -u "scripts\prepare_runtime_python.py" --clear --compact %*
 goto finish
 
 :run_with_py_launcher
 echo [INFO] Using Python launcher: py -3
-py -3 -I -X utf8 -u "scripts\prepare_runtime_python.py" --clear %*
+py -3 -I -X utf8 -u "scripts\prepare_runtime_python.py" --clear --compact %*
 goto finish
 
 :finish

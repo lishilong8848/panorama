@@ -1568,6 +1568,8 @@ async def _run(args: argparse.Namespace) -> int:
 
     try:
         from playwright.async_api import async_playwright
+
+        from pipeline_utils import chromium_launch_options
     except Exception:
         _release_run_lock(args, run_lock_fd)
         print("缺少 playwright，请先执行: python -m pip install playwright && python -m playwright install chromium")
@@ -1616,7 +1618,7 @@ async def _run(args: argparse.Namespace) -> int:
                             )
                             if not resource_acquired:
                                 raise RuntimeError(f"{site.building} 浏览器资源正在被其他任务占用，等待超时")
-                            site_browser = await p.chromium.launch(**dict(launch_options))
+                            site_browser = await p.chromium.launch(**chromium_launch_options(launch_options, p.chromium.executable_path))
                             opened_browsers.append(site_browser)
                             return await export_alarm_rules(site_browser, site, args)
                         except Exception as exc:

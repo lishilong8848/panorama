@@ -16,7 +16,7 @@ from playwright.async_api import BrowserContext, Page, async_playwright
 from app.config.inspection_data_config import INSPECTION_REPORT_TEMPLATES
 from app.config.energy_report_download_config import ENERGY_REPORT_TEMPLATES, PUE_CONFIRMATION_TEMPLATES
 
-from pipeline_utils import configure_playwright_environment
+from pipeline_utils import chromium_launch_options, configure_playwright_environment
 
 from app.shared.runtime.internal_download_browser_pool_runtime import (
     get_internal_download_browser_pool,
@@ -1773,11 +1773,11 @@ class DownloadGateway:
 
         async with async_playwright() as p:
             try:
-                browser = await p.chromium.launch(**launch_kwargs)
+                browser = await p.chromium.launch(**chromium_launch_options(launch_kwargs, p.chromium.executable_path))
             except Exception:
                 if "channel" in launch_kwargs:
                     launch_kwargs.pop("channel", None)
-                    browser = await p.chromium.launch(**launch_kwargs)
+                    browser = await p.chromium.launch(**chromium_launch_options(launch_kwargs, p.chromium.executable_path))
                 else:
                     raise
 

@@ -31,7 +31,7 @@ from app.shared.runtime.building_browser_locks import (
 )
 from app.shared.runtime.internal_download_browser_pool_runtime import get_internal_download_browser_pool
 from app.shared.utils.atomic_file import atomic_write_text
-from pipeline_utils import get_app_dir
+from pipeline_utils import chromium_launch_options, get_app_dir
 
 
 DEFAULT_RUNTIME_ROOT = Path(".runtime")
@@ -894,7 +894,7 @@ async def _capture_with_dedicated_browsers(
             browser_executable = None if bool(args.use_playwright_chromium) else _resolve_browser_executable(args.browser_executable)
             if browser_executable:
                 launch_options["executable_path"] = str(browser_executable)
-            browser = await p.chromium.launch(**launch_options)
+            browser = await p.chromium.launch(**chromium_launch_options(launch_options, p.chromium.executable_path))
             try:
                 context = await browser.new_context(
                     ignore_https_errors=True,

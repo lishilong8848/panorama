@@ -42,7 +42,7 @@ if defined QJPT_PREPARE_PYTHON_EXE (
 )
 
 :try_venv
-if exist "runtime\python\.qjpt_runtime.json" if exist "runtime\python\ms-playwright\" goto try_prepared
+if exist "runtime\python\.qjpt_runtime.json" goto try_prepared
 if exist ".venv\Scripts\python.exe" (
     "%CD%\.venv\Scripts\python.exe" -c "%PYTHON_HEALTH_PROBE%" >nul 2>nul
     if not errorlevel 1 (
@@ -60,11 +60,11 @@ if exist "runtime\python\python.exe" (
     if not errorlevel 1 (
         set "PYTHON_EXE=%CD%\runtime\python\python.exe"
         set "PYTHON_DESC=embedded runtime"
-        if exist "runtime\python\ms-playwright\" (
-            set "PLAYWRIGHT_BROWSERS_PATH=%CD%\runtime\python\ms-playwright"
-            set "PYTHONNOUSERSITE=1"
-            set "PYTHONHOME="
-            set "PYTHONPATH="
+        set "PYTHONNOUSERSITE=1"
+        set "PYTHONHOME="
+        set "PYTHONPATH="
+        for /d %%D in ("%CD%\runtime\python\ms-playwright\chromium-*") do (
+            if not defined PLAYWRIGHT_BROWSERS_PATH if exist "%%~fD\chrome-win\chrome.exe" set "PLAYWRIGHT_BROWSERS_PATH=%CD%\runtime\python\ms-playwright"
         )
         goto run_main
     )

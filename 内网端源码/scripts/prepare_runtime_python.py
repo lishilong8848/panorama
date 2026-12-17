@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -11,12 +13,19 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGET_ROOT = PROJECT_ROOT / "runtime" / "python"
 RUNTIME_META_FILENAME = ".qjpt_runtime.json"
+DEPENDENCIES_NEED_REPAIR = 20
+RUNTIME_CHECK_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
+
+
+class DependencyCheckError(RuntimeError):
+    """The Python interpreter works, but its installed packages need repair."""
 
 
 def _normalize_runtime_root(raw: Path) -> Path:
@@ -120,9 +129,9 @@ def run(root, *args, offline=False):
     }
     env.update(
         PYTHONNOUSERSITE="1",
+        PYTHONDONTWRITEBYTECODE="1",
         PYTHONUTF8="1",
         PIP_CONFIG_FILE=os.devnull,
-        PLAYWRIGHT_BROWSERS_PATH=str(root / "ms-playwright"),
         NODE_NO_WARNINGS="1",
     )
     if offline:
@@ -134,25 +143,6 @@ def run(root, *args, offline=False):
         check=True,
         timeout=900,
     )
-
-
-def prepare_browser(root):
-    # Copy only the versions expected by this Playwright driver. Its installer
-    # supplies missing executables without relying on a target user's cache.
-    cache = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ms-playwright"
-    manifest = root / "Lib/site-packages/playwright/driver/package/browsers.json"
-    for browser in json.loads(manifest.read_text(encoding="utf8"))["browsers"]:
-        if browser["name"] not in {
-            "chromium",
-            "chromium-headless-shell",
-            "ffmpeg",
-            "winldd",
-        }:
-            continue
-        name = browser["name"].replace("-", "_") + "-" + browser["revision"]
-        if (cache / name / "INSTALLATION_COMPLETE").is_file():
-            shutil.copytree(cache / name, root / "ms-playwright" / name)
-    run(root, "-m", "playwright", "install", "chromium")
 
 
 def check_offline():
@@ -172,28 +162,27 @@ def check_offline():
         (project / "runtime_dependency_lock.json").read_text(encoding="utf-8-sig")
     )["packages"]
     for row in rows:
-        module = importlib.import_module(row["import_name"])
-        if md.version(row["package"]) != row["version"] or not Path(
+        name = row["import_name"]
+        try:
+            module = importlib.import_module(name)
+            version = md.version(row["package"])
+            if name == "cryptography":
+                from cryptography.hazmat.primitives.asymmetric.x25519 import (
+                    X25519PrivateKey,
+                )
+
+                X25519PrivateKey.generate()
+        except (ImportError, OSError, RuntimeError) as exc:
+            raise DependencyCheckError(
+                f"{row['package']}=={row['version']} 无法导入：{type(exc).__name__}: {exc}"
+            ) from exc
+        if version != row["version"] or not Path(
             module.__file__
         ).resolve().is_relative_to(root):
-            raise RuntimeError("依赖版本或路径不符: " + row["package"])
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: F401
+            raise DependencyCheckError(
+                f"{row['package']} 的版本或安装路径不符，要求 {row['version']}，实际 {version}"
+            )
     from PIL import Image  # noqa: F401
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as p:
-        if not Path(p.chromium.executable_path).is_file():
-            raise RuntimeError("缺少 Chromium")
-        browser = p.chromium.launch(
-            headless=True, args=["--disable-background-networking"]
-        )
-        try:
-            page = browser.new_page(offline=True)
-            page.set_content("<title>offline</title>")
-            if page.title() != "offline":
-                raise RuntimeError("离线浏览器检查失败")
-        finally:
-            browser.close()
     sys.path.insert(0, str(project))
     from app.bootstrap.app_factory import create_app  # noqa: F401
     from app.bootstrap.container import _resolve_frontend_runtime
@@ -221,8 +210,6 @@ def check_offline():
 
 
 def prepare_offline_wheels(root, rows):
-    import hashlib
-
     cache = root / "offline-wheels"
     requirements = [f"{row['package']}=={row['version']}" for row in rows]
     receipt = cache / "manifest.json"
@@ -264,8 +251,46 @@ def prepare_offline_wheels(root, rows):
 
 
 def verify(root):
-    run(root, "-m", "pip", "--disable-pip-version-check", "check", offline=True)
+    # Import first so missing files are detected even if their package metadata
+    # still satisfies pip check.
     run(root, str(Path(__file__).resolve()), "--verify-offline", offline=True)
+    run(root, "-m", "pip", "--disable-pip-version-check", "check", offline=True)
+
+
+def repair_dependencies():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from app.modules.updater.service.runtime_dependency_sync_service import (
+        RuntimeDependencySyncService,
+    )
+
+    RuntimeDependencySyncService(
+        app_dir=PROJECT_ROOT, emit_log=lambda message: print(message, flush=True)
+    ).ensure_startup_dependencies()
+
+
+def reuse_runtime(target, rows, log):
+    log("[检查] 正在验证现有运行时和当前依赖清单")
+    try:
+        verify(target)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != DEPENDENCIES_NEED_REPAIR:
+            log(f"[检查] 运行时校验失败，退出码 {exc.returncode}，将准备替换环境。")
+            return False
+        log("[修复] 优先补齐缺失或版本不符的依赖，随后重新做完整离线检查。")
+        try:
+            prepare_offline_wheels(target, rows)
+            run(target, str(Path(__file__).resolve()), "--repair-dependencies", offline=True)
+            verify(target)
+        except RUNTIME_CHECK_ERRORS as repair_error:
+            log(f"[修复] 现有环境修复未通过，将准备替换环境：{repair_error}")
+            return False
+    except RUNTIME_CHECK_ERRORS as exc:
+        log(f"[检查] 现有运行时不可用，将准备替换环境：{exc}")
+        return False
+    else:
+        prepare_offline_wheels(target, rows)
+    log("[复用] 现有运行时已通过离线检查，直接使用。")
+    return True
 
 
 def prepare_runtime_python(
@@ -313,26 +338,24 @@ def prepare_runtime_python(
             any(target.iterdir()) and not (target / "python.exe").is_file()
         ):
             raise RuntimeError("目标目录不是可识别的运行时。")
-        if (target / "python.exe").is_file():
-            log("[检查] 正在验证现有运行时和当前依赖清单")
-            try:
-                verify(target)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                log(f"[检查] 现有运行时未通过校验，将准备替换环境：{exc}")
-            else:
-                prepare_offline_wheels(target, rows)
-                log("[复用] 现有运行时已通过离线检查，直接使用。")
-                return {**result, "reused": True}
+        if (target / "python.exe").is_file() and reuse_runtime(target, rows, log):
+            return {**result, "reused": True}
         if not clear_target:
             raise RuntimeError("目标运行时需要修复，请使用 --clear 允许校验后替换。")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix="qjpt-build-") as temp:
+    workspace = (
+        PROJECT_ROOT.parent / ".runtime"
+        if target == DEFAULT_TARGET_ROOT
+        else target.parent
+    )
+    workspace.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=workspace, prefix="qjpt-build-") as temp:
         stage = Path(temp) / "python"
         stage.mkdir()
-        log("[1/4] 准备独立 Python 标准库")
+        log("[1/3] 准备独立 Python 标准库")
         copy_python(source, stage)
         run(stage, "-m", "ensurepip", "--upgrade")
-        log("[2/4] 准备离线安装包并安装全部依赖")
+        log("[2/3] 准备离线安装包并安装全部依赖")
         prepare_offline_wheels(stage, rows)
         requirements = [r["package"] + "==" + r["version"] for r in rows]
         run(
@@ -350,9 +373,7 @@ def prepare_runtime_python(
             str(stage / "offline-wheels"),
             *requirements,
         )
-        log("[3/4] 准备随包 Chromium 浏览器")
-        prepare_browser(stage)
-        log("[4/4] 校验依赖、启动模块和离线浏览器")
+        log("[3/3] 校验依赖和离线启动模块")
         verify(stage)
         (stage / RUNTIME_META_FILENAME).write_text(
             json.dumps(
@@ -370,13 +391,7 @@ def prepare_runtime_python(
         )
         backup = None
         if target.exists():
-            parent = (
-                PROJECT_ROOT.parent / ".runtime"
-                if target == DEFAULT_TARGET_ROOT
-                else target.parent
-            )
-            parent.mkdir(parents=True, exist_ok=True)
-            backup = parent / ("qjpt-runtime-backup-" + uuid.uuid4().hex)
+            backup = workspace / ("qjpt-runtime-backup-" + uuid.uuid4().hex)
             log("旧环境备份位置: " + str(backup))
             target.rename(backup)
         try:
@@ -389,6 +404,131 @@ def prepare_runtime_python(
                 backup.rename(target)
             raise
     return result
+
+
+@contextmanager
+def preparation_lock():
+    """Prevent overlapping preparations in this source checkout on Windows."""
+    if os.name != "nt":
+        yield
+        return
+
+    import msvcrt
+
+    workspace = PROJECT_ROOT.parent / ".runtime"
+    workspace.mkdir(parents=True, exist_ok=True)
+    with (workspace / "qjpt-prepare-runtime.lock").open("a+b") as handle:
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError("另一个准备运行时窗口正在执行，请等它完成。") from exc
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def compact_delivery(target, archive, log):
+    """Keep the verified runtime and separate reversible legacy leftovers."""
+    runtime_dir = target.parent.resolve()
+    if target.resolve() != runtime_dir / target.name:
+        raise RuntimeError("运行时路径无法核验，已停止精简。")
+    if (
+        archive.resolve() != archive.absolute()
+        or archive.resolve().is_relative_to(runtime_dir.parent)
+    ):
+        raise RuntimeError("归档目录必须位于内网端目录之外，且不能使用目录链接。")
+
+    archived = 0
+    for item in runtime_dir.iterdir():
+        if (
+            not item.is_dir()
+            or item.is_symlink()
+            or getattr(item, "is_junction", lambda: False)()
+            or item.resolve() != runtime_dir / item.name
+            or item == target
+        ):
+            continue
+        if re.fullmatch(r"qjpt-build-[a-z0-9_]{8}", item.name):
+            recognized = all(child.name == "python" for child in item.iterdir())
+        elif re.fullmatch(r"qjpt-runtime-backup-[0-9a-f]{32}", item.name):
+            recognized = (item / "python.exe").is_file()
+        else:
+            continue
+        if not recognized:
+            log(f"[精简] 找到同名但无法确认来源的目录，保留：{item}")
+            continue
+
+        archive.mkdir(parents=True, exist_ok=True)
+        destination = archive / item.name
+        if destination.exists():
+            destination = archive / f"{item.name}-{uuid.uuid4().hex[:8]}"
+        try:
+            item.rename(destination)
+        except OSError as exc:
+            log(f"[精简] 暂时无法移出 {item.name}：{exc}")
+            continue
+        log(f"[精简] 已移出旧运行时构建或备份：{destination}")
+        archived += 1
+
+    browsers = target / "ms-playwright"
+    if browsers.is_dir() and browsers.resolve() == target.resolve() / browsers.name:
+        known = re.compile(r"(?:chromium(?:_headless_shell)?|ffmpeg|winldd)-[0-9]+")
+        for browser in browsers.iterdir():
+            if (
+                not known.fullmatch(browser.name)
+                or not (browser / "INSTALLATION_COMPLETE").is_file()
+                or browser.is_symlink()
+                or getattr(browser, "is_junction", lambda: False)()
+                or browser.resolve() != browsers / browser.name
+            ):
+                continue
+            destination = archive / f"playwright-{browser.name}-{uuid.uuid4().hex[:8]}"
+            archive.mkdir(parents=True, exist_ok=True)
+            browser.rename(destination)
+            log(f"[精简] 已将随包浏览器文件移出内网端目录：{destination.name}")
+        # Playwright's install links and the launcher marker can also be moved
+        # once the directory contains no remaining browser installations.
+        remaining = list(browsers.iterdir())
+        if all(
+            item.name in {".qjpt-single-chromium", ".links"}
+            and item.resolve() == browsers / item.name
+            and not item.is_symlink()
+            and not getattr(item, "is_junction", lambda: False)()
+            for item in remaining
+        ):
+            archive.mkdir(parents=True, exist_ok=True)
+            browsers.rename(archive / f"playwright-metadata-{uuid.uuid4().hex[:8]}")
+
+    removed = 0
+    lib = target / "Lib"
+    if lib.resolve() != target.resolve() / "Lib":
+        raise RuntimeError("标准库路径无法核验，已停止清理缓存。")
+    for path, dirs, files in os.walk(lib):
+        parent = Path(path)
+        dirs[:] = [
+            name for name in dirs
+            if (parent / name).resolve() == parent.resolve() / name
+        ]
+        if parent.name != "__pycache__":
+            continue
+        for filename in files:
+            cache = parent / filename
+            if cache.suffix != ".pyc" or cache.is_symlink():
+                continue
+            try:
+                source = Path(importlib.util.source_from_cache(str(cache)))
+            except ValueError:
+                continue
+            if not source.is_file():
+                continue
+            try:
+                cache.unlink()
+            except OSError:
+                continue
+            removed += 1
+    log(f"[精简] 已移出 {archived} 个旧目录，清理 {removed} 个可重建的 Python 缓存文件。")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -411,6 +551,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="现有环境校验失败时，允许在新环境通过校验后备份并替换",
     )
     parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="默认内网端运行时通过验证后，移出旧构建、备份及随包浏览器并清理缓存",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="仅打印计划，不实际复制文件",
@@ -424,12 +569,23 @@ def main(argv: list[str] | None = None) -> int:
     target_root = Path(str(args.target_root or "").strip() or str(DEFAULT_TARGET_ROOT))
     print(f"[运行时准备] 源运行时目录: {source_root}", flush=True)
     print(f"[运行时准备] 目标目录: {target_root}", flush=True)
-    result = prepare_runtime_python(
-        source_root=source_root,
-        target_root=target_root,
-        clear_target=bool(args.clear),
-        dry_run=bool(args.dry_run),
-    )
+    kwargs = {
+        "source_root": source_root,
+        "target_root": target_root,
+        "clear_target": args.clear,
+        "dry_run": args.dry_run,
+    }
+    if args.dry_run:
+        result = prepare_runtime_python(**kwargs)
+    else:
+        with preparation_lock():
+            result = prepare_runtime_python(**kwargs)
+            if args.compact and Path(result["target_root"]) == DEFAULT_TARGET_ROOT:
+                compact_delivery(
+                    DEFAULT_TARGET_ROOT,
+                    PROJECT_ROOT.parent / ".runtime" / "qjpt-portable-archive",
+                    lambda message: print(message, flush=True),
+                )
     print(
         "[运行时准备] 完成: "
         f"packages={result['packages']}, dry_run={result['dry_run']}",
@@ -438,6 +594,15 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.dry_run):
         print("[运行时准备] 当前为 dry-run，未实际写入文件。", flush=True)
     else:
+        target = Path(result["target_root"])
+        for extra in sorted(target.parent.iterdir()):
+            if extra.is_dir() and extra.name.startswith(
+                ("qjpt-build-", "qjpt-runtime-backup-")
+            ):
+                print(
+                    f"[交付] {extra} 是临时构建或备份目录，复制内网端时请排除。",
+                    flush=True,
+                )
         print("[OK] 离线环境准备并校验通过。请连同上方目标目录一起复制。", flush=True)
     return 0
 
@@ -446,8 +611,13 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--verify-offline"]:
             check_offline()
+        elif sys.argv[1:] == ["--repair-dependencies"]:
+            repair_dependencies()
         else:
             raise SystemExit(main())
+    except DependencyCheckError as exc:
+        print(f"[依赖检查] {exc}", file=sys.stderr)
+        raise SystemExit(DEPENDENCIES_NEED_REPAIR) from None
     except (
         OSError,
         RuntimeError,
