@@ -19,6 +19,7 @@ export const CONFIG_COMMON_DEPLOYMENT_TAB_TEMPLATE = `
   </div>
 
   <div class="config-panel-grid two-col">
+    <alarm-relay-settings></alarm-relay-settings>
     <div class="content-card config-panel-card">
       <div class="section-title">角色模式</div>
       <div class="form-row">

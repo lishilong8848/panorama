@@ -297,6 +297,37 @@ def test_pairing_retry_discards_failed_handshake_and_does_not_pull_until_approve
     client.alarm_snapshots.assert_not_called()
 
 
+def test_pairing_and_pause_do_not_require_internal_bridge(monkeypatch,tmp_path):
+    from app.modules.internal_bridge_http.service.alarm_device import Device, pairing_mac
+
+    lamp=Device('lighthouse',tmp_path)
+    relay=alarm_relay.PairedRelay(Device('relay',tmp_path),'http://127.0.0.1/api/alarm-auto/ingest')
+    state='pending'
+    def request(url,path,headers):
+        if 'X-Alarm-Device' not in headers:
+            return json.dumps({'data':{'public':lamp.public}}).encode(),''
+        assert headers['X-Alarm-Flow']=='1'
+        secret=lamp.derive(headers['X-Alarm-Device'],'push')
+        proof=pairing_mac(secret,headers['X-Alarm-Nonce'],headers['X-Alarm-Time'],state)
+        data={'ready':state=='ready'}
+        if state=='paused':
+            data['paused']=True
+        return json.dumps({'data':data}).encode(),proof
+
+    monkeypatch.setattr(alarm_relay,'alarm_request',request)
+    internal=Mock(return_value=None)
+    assert relay.read(resolve_client=internal) is None
+    assert relay.wait_reason=='pairing_pending'
+    state='paused'
+    assert relay.read(resolve_client=internal) is None
+    assert relay.wait_reason=='paused'
+    internal.assert_not_called()
+    state='ready'
+    assert relay.read(resolve_client=internal) is None
+    assert relay.wait_reason=='internal_unavailable'
+    internal.assert_called_once_with()
+
+
 def test_managed_delivery_checks_response_signature_and_nonce(monkeypatch):
     key = secrets.token_bytes(32)
     body = b'{"ok":true,"data":{}}'

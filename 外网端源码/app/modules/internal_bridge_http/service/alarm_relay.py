@@ -11,10 +11,17 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from app.shared.utils.runtime_temp_workspace import resolve_runtime_state_root
+from pipeline_utils import get_app_dir
 
 from app.modules.internal_bridge_http.service.alarm_transport import INGEST_PATH, PULL_PATH, MAX_AGE, alarm_request, target
 from app.modules.internal_bridge_http.service.alarm_device import Device, fingerprint, manual_key, pairing_mac
 from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient
+from app.modules.internal_bridge_http.service.alarm_relay_settings import (
+    RelaySettings, RelaySettingsChanged, load_settings, normalize_address, save_settings,
+)
 
 INTERVAL = 10
 _SCOPES = {"A", "B", "C", "D", "E", "H", "110"}
@@ -81,6 +88,7 @@ class PairedRelay:
         self.device = device
         self.host = url.removesuffix(INGEST_PATH)
         self._servers = {}
+        self.wait_reason = 'pairing_pending'
 
     def _channel(self, host, link):
         path = PULL_PATH+'/peer' if link=='pull' else '/api/alarm-auto/peer'
@@ -92,43 +100,162 @@ class PairedRelay:
             self._servers[link] = host,public,key
         return self._servers[link][1:]
 
-    def read(self, client):
+    def read(self, client=None, *, resolve_client=None):
         try:
-            return self._read(client)
+            return self._read(client,resolve_client)
         except Exception:
             # Rediscover after a broken handshake. The persisted device bindings still apply.
             self._servers.clear()
             raise
 
-    def _read(self, client):
+    def _read(self, client, resolve_client):
+        key = self.probe()
+        if key is None:
+            return None
+        if resolve_client is not None:
+            client = resolve_client()
+        if client is None:
+            self.wait_reason = "internal_unavailable"
+            return None
+        source,pull = self._channel(client.base_url,'pull')
+        rows = client.alarm_snapshots(pull,self.device.public)
+        self.device.pin(source,'internal')
+        self.wait_reason = "paired"
+        return rows,key
+
+    def probe(self):
+        try:
+            return self._probe()
+        except Exception:
+            self._servers.pop("push",None)
+            raise
+
+    def _probe(self):
         public,key = self._channel(self.host,'push')
         path = '/api/alarm-auto/peer'
         stamp,nonce = str(int(time.time())),secrets.token_hex(16)
         raw,sig = alarm_request(self.host+path,path,{
             'X-Alarm-Time':stamp, 'X-Alarm-Nonce':nonce, 'X-Alarm-Device':self.device.public,
+            'X-Alarm-Flow':'1',
             'X-Alarm-Proof':pairing_mac(key,nonce,stamp,'request'),
         })
-        ready = json.loads(raw)['data']['ready'] is True
-        if not hmac.compare_digest(sig,pairing_mac(key,nonce,stamp,'ready' if ready else 'pending')):
+        status = json.loads(raw)['data']
+        ready = status['ready'] is True
+        paused = status.get('paused') is True and not ready
+        proof = 'ready' if ready else 'paused' if paused else 'pending'
+        if not hmac.compare_digest(sig,pairing_mac(key,nonce,stamp,proof)):
             raise ValueError('灯塔身份未核实')
-        if not ready:
-            return None
-        self.device.pin(public,'lighthouse')
-        source,pull = self._channel(client.base_url,'pull')
-        # Only the configured address is contacted. Retain the first authenticated peer across restarts.
-        rows = client.alarm_snapshots(pull,self.device.public)
-        self.device.pin(source,'internal')
-        return rows,key
+        if ready or paused:
+            self.device.pin(public,'lighthouse')
+        self.wait_reason = 'paired' if ready else 'paused' if paused else 'pairing_pending'
+        return key if ready else None
 
 
 class AlarmRelay:
-    def __init__(self):
+    def __init__(self, settings_path: Path | None = None):
         self._stop = threading.Event()
-        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._lock = threading.RLock()
         self._thread = None
         self._paired = None
         self._seen = {}
         self._status = {}
+        self._settings_path = settings_path
+        self._settings = None
+        self._invalid_settings = False
+        self._device = None
+        self._pair_until = 0.0
+        self._last_probe = float("-inf")
+        self._pair_state = "not_requested"
+        self._last_checked = None
+        self._restart_requested = False
+
+    def _path(self, container):
+        if self._settings_path is None:
+            self._settings_path = resolve_runtime_state_root(
+                runtime_config=container.runtime_config, app_dir=get_app_dir()
+            ) / "alarm-relay-settings.json"
+        return self._settings_path
+
+    def _load(self, container):
+        if self._settings is None:
+            try:
+                self._settings = load_settings(self._path(container))
+                self._invalid_settings = False
+            except (OSError, TypeError, ValueError):
+                self._invalid_settings = True
+                self._settings = RelaySettings()
+        return self._settings
+
+    def _own_device(self):
+        if self._device is None:
+            self._device = Device("relay")
+        return self._device
+
+    def console_status(self, container):
+        with self._lock:
+            settings = self._load(container)
+            mode, state, code = "pairing", self._pair_state, ""
+            try:
+                if manual_key():
+                    mode, state = "legacy", "legacy"
+                else:
+                    code = fingerprint(self._own_device().public)
+            except (KeyError, OSError, ValueError):
+                state = "invalid_config"
+            if self._invalid_settings:
+                state = "invalid_config"
+            return dict(
+                address=settings.address, enabled=settings.enabled, revision=settings.revision,
+                fingerprint=code, mode=mode, pair_state=state, last_checked_at=self._last_checked,
+            )
+
+    def _current_revision(self, container, revision):
+        settings = self._load(container)
+        if revision != settings.revision:
+            raise RelaySettingsChanged("告警联动配置已更新，请刷新后再操作。")
+        return settings
+
+    def configure(self, container, address, enabled, revision):
+        address = normalize_address(address)
+        if enabled and not address:
+            raise ValueError("请填写灯塔局域网地址。")
+        with self._lock:
+            before = self._current_revision(container, revision)
+            new = RelaySettings(address, enabled, before.revision + 1)
+            save_settings(self._path(container), new)
+            self._settings = new
+            self._invalid_settings = False
+            self._pair_until = 0.0
+            if address != before.address:
+                self._paired = None
+                self._seen.clear()
+                self._status.clear()
+                self._last_checked = None
+                self._pair_state = "not_requested"
+            if enabled:
+                self._ensure_worker(container)
+            self._wake.set()
+            return self.console_status(container)
+
+    def request_pair(self, container, revision):
+        with self._lock:
+            settings = self._current_revision(container, revision)
+            if not settings.address:
+                raise ValueError("请先保存灯塔局域网地址。")
+            if manual_key():
+                raise ValueError("当前沿用旧连接配置，无需发起设备配对。")
+            if not self._armed(container):
+                raise ValueError("外网端运行服务尚未启动，请稍后重试。")
+            try:
+                self._own_device()
+            except (KeyError, OSError, ValueError):
+                raise ValueError("外网端运行账号的设备身份暂不可用。") from None
+            self._pair_until = time.monotonic() + 120
+            self._pair_state = "connecting"
+            self._ensure_worker(container)
+            self._wake.set()
+            return self.console_status(container)
 
     def local_status(self) -> dict:
         """仅保存本进程已识别楼栋的回执时间和固定错误类型。"""
@@ -143,75 +270,154 @@ class AlarmRelay:
                 state["last_success_at"] = int(time.time())
 
     def start(self, container) -> None:
-        if os.getenv("LIGHTHOUSE_ALARM_BRIDGE_ENABLED") != "1":
-            return
-        key = None
-        source = os.getenv("LIGHTHOUSE_ALARM_SOURCE", "nantong")
-        url = os.getenv("LIGHTHOUSE_ALARM_INGEST_URL", "")
-        try:
-            target(url, INGEST_PATH)
-            key = manual_key()
-            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", source):
-                raise ValueError
-            paired = None if key else PairedRelay(Device('relay'),url)
-        except (ValueError,OSError,KeyError):
-            container.add_system_log("[告警联动] 连接身份、站点或地址配置无效，转发未启动", suppress_alert_upload=True)
-            return
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            if self._thread and self._thread.is_alive() and not self._stop.is_set():
                 return
-            self._stop.clear()
-            self._paired = paired
-            if self._paired:
-                code = fingerprint(self._paired.device.public)
-                container.add_system_log(f"[告警联动] 外网端设备识别码 {code}，首次连接请在灯塔核对确认", suppress_alert_upload=True)
-            self._thread = threading.Thread(target=self._loop, args=(container, source, url, key),
-                                            daemon=True, name="alarm-relay")
-            self._thread.start()
+            if self._settings is not None and self._settings.revision == 0:
+                self._settings = None
+            settings = self._load(container)
+            if settings.enabled:
+                self._ensure_worker(container)
+            elif self._invalid_settings:
+                container.add_system_log("[告警联动] 配置无效，请在部署与桥接中核对灯塔地址。",
+                                         suppress_alert_upload=True)
+
+    def _ensure_worker(self, container):
+        if self._thread and self._thread.is_alive():
+            if self._stop.is_set():
+                self._restart_requested = True
+            return
+        try:
+            key = manual_key()
+            source = os.getenv("LIGHTHOUSE_ALARM_SOURCE","nantong")
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}",source):
+                raise ValueError
+            if key is None:
+                self._own_device()
+        except (KeyError, OSError, ValueError):
+            self._pair_state = "invalid_config"
+            return
+        self._stop.clear()
+        self._restart_requested = False
+        self._thread = threading.Thread(target=self._worker_main,args=(container,source,key),
+                                        daemon=True,name="alarm-relay")
+        self._thread.start()
+
+    def _worker_main(self, container, source, key):
+        try:
+            self._loop(container,source,key)
+        finally:
+            with self._lock:
+                if self._restart_requested:
+                    self._thread = None
+                    self._ensure_worker(container)
 
     def stop(self) -> None:
         with self._lock:
             self._stop.set()
+            self._wake.set()
+            self._pair_until = 0.0
+            self._restart_requested = False
             thread = self._thread
         if thread:
             thread.join(timeout=4)
 
     @staticmethod
-    def _enabled(container) -> bool:
-        runtime = container.runtime_config
-        return (container.runtime_services_armed and runtime.get("deployment", {}).get("role_mode") == "external"
-                and runtime.get("internal_bridge_http", {}).get("enabled") is True)
+    def _armed(container) -> bool:
+        return (container.runtime_services_armed
+                and container.runtime_config.get("deployment", {}).get("role_mode") == "external")
 
-    def _loop(self, container, source, url, key):
+    @staticmethod
+    def _enabled(container) -> bool:
+        return (AlarmRelay._armed(container)
+                and container.runtime_config.get("internal_bridge_http", {}).get("enabled") is True)
+
+    @staticmethod
+    def _internal_client(container):
+        if AlarmRelay._enabled(container):
+            return InternalBridgeHttpClient.from_runtime_config(container.runtime_config)
+        return None
+
+    def _still_enabled(self, container, revision):
+        with self._lock:
+            return (not self._stop.is_set() and self._settings.revision == revision
+                    and self._settings.enabled and self._enabled(container))
+
+    def _loop(self, container, source, key):
         pending = {}
         last_issue = ""
         with ThreadPoolExecutor(max_workers=7, thread_name_prefix="alarm-ingest") as pool:
             while not self._stop.is_set():
-                start = time.monotonic()
+                with self._lock:
+                    self._wake.clear()
+                    if self._stop.is_set():
+                        break
+                    settings = self._settings
+                    requested = self._pair_until > time.monotonic()
+                    active = (settings.enabled or requested) and settings.address and self._armed(container)
+                    paired = None
+                    if active and key is None:
+                        if self._paired is None:
+                            self._paired = PairedRelay(self._device,settings.ingest_url)
+                        paired = self._paired
+                    delay = 1.1 - (time.monotonic() - self._last_probe)
+                    if active and delay <= 0:
+                        self._last_probe = time.monotonic()
+                if not active:
+                    self._wake.wait(INTERVAL)
+                    continue
+                if delay > 0:
+                    self._wake.wait(delay)
+                    continue
+                snapshots, signing_key = None, key
+                issue = ""
                 try:
-                    if self._enabled(container):
-                        client = InternalBridgeHttpClient.from_runtime_config(container.runtime_config)
+                    if paired:
+                        if settings.enabled:
+                            result = paired.read(resolve_client=lambda: self._internal_client(container)
+                                                 if self._still_enabled(container,settings.revision) else None)
+                            if result is not None:
+                                snapshots, signing_key = result
+                        else:
+                            paired.probe()
+                        state = "pending" if paired.wait_reason == "pairing_pending" else paired.wait_reason
+                        issue = "" if state == "paired" else state
+                    else:
+                        state = "legacy"
+                        client = self._internal_client(container) if self._still_enabled(container,settings.revision) else None
                         if client is None:
-                            raise ValueError("内网端地址未配置")
-                        result = (client.alarm_snapshots(key), key) if key else self._paired.read(client)
-                        if result is not None:
-                            snapshots, signing_key = result
-                            self._forward(container, source, url, signing_key, snapshots, pool, pending)
-                            last_issue = ""
-                        elif last_issue != "pending":
-                            last_issue = "pending"
-                            for scope in self.local_status():
-                                self._record(scope, "pairing_pending")
-                            container.add_system_log("[告警联动] 等待灯塔管理员确认设备，暂不拉取快照", suppress_alert_upload=True)
+                            issue = "internal_unavailable"
+                        else:
+                            snapshots = client.alarm_snapshots(key)
+                except PermissionError:
+                    state = issue = "identity_changed"
                 except Exception:
-                    for scope in self.local_status():
-                        self._record(scope, "pull_failed")
-                    if last_issue != "failed":
-                        last_issue = "failed"
-                        container.add_system_log("[告警联动] 设备核对或采集失败，请检查配对状态和内网地址，下一轮自动重试", suppress_alert_upload=True)
-                self._stop.wait(INTERVAL - (time.monotonic() - start) % INTERVAL)
+                    state = issue = "unreachable"
+                with self._lock:
+                    if settings.revision == self._settings.revision and not self._stop.is_set():
+                        self._pair_state = state
+                        self._last_checked = int(time.time())
+                        if state in ("paired", "paused", "internal_unavailable"):
+                            self._pair_until = 0.0
+                        if snapshots is not None and self._still_enabled(container,settings.revision):
+                            self._forward(container,source,settings.ingest_url,signing_key,snapshots,pool,pending,
+                                          revision=settings.revision,verify_receipt=bool(paired))
+                        if issue != last_issue:
+                            for scope in self.local_status():
+                                self._record(scope, {"pending":"pairing_pending","unreachable":"pull_failed"}.get(issue,issue))
+                            messages = {
+                                "pending":"等待灯塔管理员确认设备，暂不拉取快照",
+                                "paused":"灯塔已暂停告警接收，暂不拉取或转发快照",
+                                "internal_unavailable":"请开启内网 HTTP 桥并配置内网端地址",
+                                "identity_changed":"配对设备身份已变化，请管理员核对",
+                                "unreachable":"设备核对或采集失败，请核对局域网地址及桥接状态",
+                            }
+                            if issue:
+                                container.add_system_log(f"[告警联动] {messages[issue]}", suppress_alert_upload=True)
+                            last_issue = issue
+                self._wake.wait(INTERVAL)
 
-    def _forward(self, container, source, url, key, snapshots, pool, pending):
+    def _forward(self, container, source, url, key, snapshots, pool, pending, *, revision=None, verify_receipt=False):
         counts = Counter(s["scope"] for s in snapshots if isinstance(s, dict) and isinstance(s.get("scope"), str))
         for scope in self.local_status().keys() - counts.keys():
             self._record(scope, "snapshot_missing")
@@ -233,19 +439,25 @@ class AlarmRelay:
             self._seen[scope] = snapshot["sampled_at"]
             if scope in pending and not pending[scope].done():
                 continue
-            pending[scope] = pool.submit(self._deliver, container, url, key, snapshot)
+            pending[scope] = pool.submit(self._deliver,container,url,key,snapshot,revision=revision,verify_receipt=verify_receipt)
 
-    def _deliver(self, container, url, key, snapshot):
-        if self._stop.is_set() or not self._enabled(container):
+    def _deliver(self, container, url, key, snapshot, *, revision=None, verify_receipt=False):
+        if revision is not None:
+            if not self._still_enabled(container,revision):
+                return
+        elif self._stop.is_set() or not self._enabled(container):
             return
         try:
-            ok = send_snapshot(url,key,snapshot,verify_receipt=True) if self._paired else send_snapshot(url,key,snapshot)
+            ok = send_snapshot(url,key,snapshot,verify_receipt=True) if verify_receipt else send_snapshot(url,key,snapshot)
             error = "" if ok else "invalid_receipt"
         except TimeoutError:
             error = "timeout"
         except Exception:
             error = "ingest_failed"
-        self._record(snapshot["scope"], error)
+        with self._lock:
+            if revision is not None and self._settings.revision != revision:
+                return
+            self._record(snapshot["scope"], error)
         if error:
             container.add_system_log(f"[告警联动] {snapshot['scope']} 本轮未收到有效回执，不重试 ({error})",
                                      suppress_alert_upload=True)
