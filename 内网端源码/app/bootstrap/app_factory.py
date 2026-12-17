@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, StrictBool
 
 from app.bootstrap.container import build_container
@@ -28,6 +29,7 @@ from app.modules.report_pipeline.service.shared_bridge_waiting_job_helper import
 )
 from app.modules.shared_bridge.api.routes import router as shared_bridge_router
 from app.modules.internal_bridge_http.api.routes import router as internal_bridge_http_router
+from app.modules.alarm_export.repository.alarm_snapshot_repository import AlarmSnapshotConfigurationError
 from app.modules.alarm_rule_export.api.routes import router as alarm_rule_export_router
 from app.modules.shared_bridge.service.runtime_status_coordinator import RuntimeStatusCoordinator
 from app.modules.user.api.routes import router as user_router
@@ -46,6 +48,7 @@ from pipeline_utils import get_app_dir, get_app_root_dir
 
 
 _ALARM_COLLECTION_PATH = "/api/console/alarm-collection"
+_ALARM_DATABASE_PATH = f"{_ALARM_COLLECTION_PATH}/database"
 
 
 _EXTERNAL_REVIEW_ALLOWED_PREFIXES = (
@@ -71,6 +74,7 @@ _ROLE_SELECTION_ALLOWED_EXACT = {
     "/api/runtime/activate-startup",
     "/api/runtime/exit-current",
     _ALARM_COLLECTION_PATH,
+    _ALARM_DATABASE_PATH,
 }
 _ROLE_SELECTION_ALLOWED_PREFIXES = (
     "/assets/",
@@ -163,6 +167,14 @@ def _require_alarm_collection_console(request: Request):
     return container
 
 
+def _require_alarm_database_console(request: Request):
+    container = _require_alarm_collection_console(request)
+    if not (request.client and _is_loopback_client(request.client.host)
+            and _is_loopback_client(request.url.hostname)):
+        raise HTTPException(403, detail="请在运行内网端的电脑上打开本机控制台配置告警数据库。")
+    return container
+
+
 def _install_alarm_collection_routes(app: FastAPI) -> None:
     @app.get(_ALARM_COLLECTION_PATH, include_in_schema=False)
     def alarm_collection_status(request: Request):
@@ -178,6 +190,30 @@ def _install_alarm_collection_routes(app: FastAPI) -> None:
                                                          device_pairing=payload.device_pairing)
         except OSError:
             raise HTTPException(503, detail="告警采集设置保存失败，请检查内网端运行目录权限后重试。") from None
+        return JSONResponse(status, headers={"Cache-Control": "private, no-store"})
+
+    @app.get(_ALARM_DATABASE_PATH, include_in_schema=False)
+    def alarm_database_status(request: Request):
+        container = _require_alarm_database_console(request)
+        status = container.alarm_snapshots.database_status(container)
+        return JSONResponse(status, headers={"Cache-Control": "private, no-store"})
+
+    @app.put(_ALARM_DATABASE_PATH, include_in_schema=False)
+    async def set_alarm_database(request: Request):
+        container = _require_alarm_database_console(request)
+        content = await request.body()
+        if len(content) > 8192:
+            raise HTTPException(413, detail="告警数据库配置内容过长。")
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            raise HTTPException(400, detail="告警数据库配置格式有误。") from None
+        try:
+            status = await run_in_threadpool(container.alarm_snapshots.configure_database, container, payload)
+        except AlarmSnapshotConfigurationError as exc:
+            raise HTTPException(400, detail=str(exc)) from None
+        except OSError:
+            raise HTTPException(503, detail="告警数据库配置保存失败，请检查当前 Windows 用户和运行目录权限。") from None
         return JSONResponse(status, headers={"Cache-Control": "private, no-store"})
 
 
@@ -285,16 +321,16 @@ def _internal_config_payload(config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _internal_config_for_disk(config: Dict[str, Any]) -> Dict[str, Any]:
-    # 精简配置落盘时保留本机连接和访问限制，不能通过控制台读写这些字段。
+    # 保留旧版告警数据库配置和桥接访问限制，普通配置表单不修改这些字段。
     data = _internal_config_payload(config)
     db = config.get("features", {}).get("alarm_export", {}).get("db")
     if isinstance(db, dict):
         data["features"]["alarm_export"] = {"db": copy.deepcopy(db)}
-        bridge = config.get("common", {}).get("internal_bridge_http", {})
-        if isinstance(bridge, dict):
-            data["common"]["internal_bridge_http"] = {
-                k: copy.deepcopy(bridge[k]) for k in ("enabled", "allowed_client_ips", "bind_host", "port") if k in bridge
-            }
+    bridge = config.get("common", {}).get("internal_bridge_http")
+    if isinstance(bridge, dict):
+        data["common"]["internal_bridge_http"] = {
+            k: copy.deepcopy(bridge[k]) for k in ("enabled", "allowed_client_ips", "bind_host", "port") if k in bridge
+        }
     return data
 
 

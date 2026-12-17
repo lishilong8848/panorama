@@ -18,6 +18,12 @@ from app.modules.alarm_export.repository.alarm_snapshot_repository import (
     AlarmSnapshotRepository,
     enabled_sites,
 )
+from .alarm_database import (
+    database_console_status,
+    database_override_path,
+    load_database_override,
+    save_database_override,
+)
 from .alarm_device import Device, manual_key
 
 INTERVAL = 10
@@ -100,6 +106,8 @@ class AlarmSnapshots:
             state = "bridge_off"
         elif not sites:
             state = "no_sites"
+        elif failed and not ready and all(self._status[scope]["last_error"] == "configuration" for scope in failed):
+            state = "db_config_error"
         elif failed:
             state = "partial" if ready else "sample_error"
         else:
@@ -130,11 +138,30 @@ class AlarmSnapshots:
             self._reconcile(container)
             return self._console_status(container)
 
-    def _clear_samples(self) -> None:
-        # Existing database reads may finish, but their results cannot enter the next session.
+    def _database_path(self, container) -> Path:
+        return database_override_path(self._path(container).parent)
+
+    def database_status(self, container) -> dict:
+        with self._lock:
+            return database_console_status(container.runtime_config, self._database_path(container))
+
+    def configure_database(self, container, payload: dict) -> dict:
+        with self._lock:
+            runtime = container.runtime_config
+            path = self._database_path(container)
+            save_database_override(runtime, path, payload)
+            self._invalidate_samples()
+            self._wake.set()
+            return database_console_status(runtime, path)
+
+    def _invalidate_samples(self) -> None:
+        # In-flight database reads must not publish after their configuration changes.
         self._generation += 1
         self._latest.clear()
         self._status.clear()
+
+    def _clear_samples(self) -> None:
+        self._invalidate_samples()
         self._key = b""
         self._device = None
 
@@ -223,7 +250,8 @@ class AlarmSnapshots:
                         for scope in self._latest.keys() - sites.keys():
                             del self._latest[scope]
                         if sites:
-                            repo = AlarmSnapshotRepository(container.runtime_config)
+                            override = load_database_override(self._database_path(container))
+                            repo = AlarmSnapshotRepository(container.runtime_config, db_override=override)
                             for scope, host in sites.items():
                                 old = pending.get(scope)
                                 if old and not old[1].done():

@@ -23,7 +23,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from app.bootstrap.app_factory import _install_alarm_collection_routes
+from app.bootstrap.app_factory import _install_alarm_collection_routes, _internal_config_for_disk
 from app.bootstrap.container import AppContainer
 from app.config.config_adapter import adapt_runtime_config, ensure_v3_config
 from app.modules.alarm_export.repository.alarm_snapshot_repository import (
@@ -32,6 +32,7 @@ from app.modules.alarm_export.repository.alarm_snapshot_repository import (
     enabled_sites,
 )
 from app.modules.internal_bridge_http.api.routes import router
+from app.modules.internal_bridge_http.service import alarm_database as database_settings
 from app.modules.internal_bridge_http.service import alarm_snapshots as collector
 from app.modules.internal_bridge_http.service.alarm_snapshots import AlarmSnapshots, INTERVAL
 from app.shared.runtime_dependency_spec import normalized_runtime_dependency_specs
@@ -543,6 +544,19 @@ def collection_settings(tmp_path, monkeypatch):
     return container, tmp_path / "alarm-collection.json"
 
 
+@pytest.fixture
+def fake_alarm_database_protection(monkeypatch):
+    if os.name == "nt":
+        return
+    def test_protection(data, *, reading=False):
+        if reading:
+            if not data.startswith(b"fixture:"):
+                raise ValueError("invalid test fixture")
+            return bytes(byte ^ 0x51 for byte in data[8:])
+        return b"fixture:" + bytes(byte ^ 0x51 for byte in data)
+    monkeypatch.setattr(database_settings, "_local_protection", test_protection)
+
+
 def wait_collection(predicate):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -551,6 +565,80 @@ def wait_collection(predicate):
             return result
         time.sleep(0.02)
     pytest.fail("告警采集状态未按时更新")
+
+
+def test_alarm_database_console_checks_access_and_preserves_password(tmp_path, monkeypatch, fake_alarm_database_protection):
+    container, _ = collection_settings(tmp_path, monkeypatch)
+    app = collection_app(container)
+    path = container.alarm_snapshots._database_path(container)
+    assert path.is_relative_to(tmp_path / "NantongOperations")
+    endpoint = f"{COLLECTION_PATH}/database"
+    password = "  mock-db-password-to-keep  "
+    settings = {"user": "live-reader", "database": "alarm_fixture", "port": 3308, "charset": "utf8"}
+    with TestClient(app, base_url=CONSOLE_BASE, client=("127.0.0.1", 44300)) as client:
+        original = client.get(endpoint, headers=CONSOLE_HEADERS)
+        assert original.json()["source"] == "existing" and original.json()["password_saved"]
+        assert "password" not in original.json()
+        assert client.get(endpoint).status_code == 403
+
+        blocked = client.put(endpoint, json={**settings, "password": password},
+                             headers={**CONSOLE_HEADERS, "Origin": "http://foreign.invalid"})
+        assert blocked.status_code == 403
+        assert not path.exists()
+        invalid = client.put(endpoint, json={**settings, "password": [password]}, headers=CONSOLE_HEADERS)
+        assert invalid.status_code == 400 and password.strip() not in invalid.text
+
+        saved = client.put(endpoint, json={**settings, "password": password}, headers=CONSOLE_HEADERS)
+        assert saved.status_code == 200
+        assert saved.headers["cache-control"] == "private, no-store"
+        assert saved.json() == {**settings, "source": "local", "password_saved": True, "scopes": ["A"]}
+        assert password.strip() not in saved.text and password.strip().encode() not in path.read_bytes()
+        edited = client.put(endpoint, json={**settings, "user": "rotated-reader", "password": ""},
+                            headers=CONSOLE_HEADERS)
+        assert edited.json()["user"] == "rotated-reader"
+        assert database_settings.load_database_override(path)["password"] == password
+        assert container.runtime_config["alarm_export"]["db"]["user"] == "fixture"
+        disk_config = _internal_config_for_disk({"common": {"internal_bridge_http": container.runtime_config["internal_bridge_http"]}})
+        assert disk_config["common"]["internal_bridge_http"] == container.runtime_config["internal_bridge_http"]
+        assert "alarm_export" not in disk_config["features"]
+
+    lan_base = "http://192.168.224.50:18765"
+    with TestClient(app, base_url=lan_base, client=("192.168.224.51", 44300)) as client:
+        headers = {**CONSOLE_HEADERS, "Origin": lan_base}
+        assert client.get(COLLECTION_PATH, headers=headers).status_code == 200
+        assert client.get(endpoint, headers=headers).status_code == 403
+        assert client.put(endpoint, json=settings, headers=headers).status_code == 403
+
+
+def test_alarm_database_replaces_unreadable_settings_and_refreshes_collector(tmp_path, monkeypatch, fake_alarm_database_protection):
+    container, _ = collection_settings(tmp_path, monkeypatch)
+    service = container.alarm_snapshots
+    path = service._database_path(container)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"invalid protected data")
+    endpoint = f"{COLLECTION_PATH}/database"
+    settings = {"user": "new-user", "password": "simulated-rotation",
+                "database": "alarm_fixture", "port": 3310, "charset": "utf8"}
+    connections = []
+    monkeypatch.setattr(AlarmSnapshotRepository, "latest", lambda self, host, stamp: (
+        connections.append((host, self.db["user"], self.db["password"], self.db["port"])) or []
+    ))
+    with TestClient(collection_app(container), base_url=CONSOLE_BASE, client=("127.0.0.1", 44300)) as client:
+        assert client.get(endpoint, headers=CONSOLE_HEADERS).json()["source"] == "unreadable"
+        assert not client.get(endpoint, headers=CONSOLE_HEADERS).json()["password_saved"]
+        assert client.put(endpoint, json={**settings, "password": ""}, headers=CONSOLE_HEADERS).status_code == 400
+        service.start(container)
+        try:
+            client.put(COLLECTION_PATH, headers=CONSOLE_HEADERS, json={"enabled": True}).raise_for_status()
+            wait_collection(lambda: service.console_status(container)["state"] == "db_config_error")
+            assert not connections
+            device, generation = service._device, service._generation
+            client.put(endpoint, headers=CONSOLE_HEADERS, json=settings).raise_for_status()
+            wait_collection(lambda: service.console_status(container)["state"] == "ready")
+            assert connections[0] == ("a.invalid", settings["user"], settings["password"], settings["port"])
+            assert service._device is device and service._generation > generation
+        finally:
+            service.stop()
 
 
 def test_console_toggles_immediately_and_restores_setting_on_restart(tmp_path, monkeypatch):

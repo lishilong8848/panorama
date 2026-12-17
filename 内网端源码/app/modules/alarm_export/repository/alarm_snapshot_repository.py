@@ -96,21 +96,26 @@ class AlarmSnapshotConfigurationError(ValueError):
     """Configuration failure safe to display in the local console."""
 
 
+def snapshot_export_config(runtime: dict) -> dict:
+    export = runtime.get("alarm_export")
+    if not isinstance(export, dict) or "db" not in export:
+        export = runtime.get("alarm_bitable_export")
+    export = export if isinstance(export, dict) else {}
+    db = export.get("db")
+    return {**export, "db": db if isinstance(db, dict) else {}}
+
+
 class AlarmSnapshotRepository(AlarmEventRepository):
-    def __init__(self, runtime: dict):
-        export = runtime.get("alarm_export")
-        if not isinstance(export, dict) or "db" not in export:
-            export = runtime.get("alarm_bitable_export")
-        export = export if isinstance(export, dict) else {}
-        db = export.get("db")
-        db = db if isinstance(db, dict) else {}
+    def __init__(self, runtime: dict, *, db_override: dict | None = None):
+        export = snapshot_export_config(runtime)
+        db = {**export["db"], **(db_override or {})}
         missing = [
             label for name, label in (("user", "数据库账号"), ("password", "数据库密码"), ("database", "数据库名称"))
             if not isinstance(db.get(name), str) or not db[name].strip()
         ]
         if missing:
             raise AlarmSnapshotConfigurationError("告警数据库连接缺少" + "、".join(missing))
-        super().__init__(runtime, export)
+        super().__init__(runtime, {**export, "db": db})
         self.db = self._normalize_db_cfg()
 
     def _connect(self, host: str):

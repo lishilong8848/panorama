@@ -86,8 +86,17 @@ const ALARM_COLLECTION_LABELS = {
   sample_error: ["采集失败，等待重试", "danger"],
   identity_error: ["采集身份初始化失败", "danger"],
   config_error: ["开关配置读取异常", "danger"],
+  db_config_error: ["告警数据库配置异常", "danger"],
 };
 const alarmCollection = { data: null, error: "", saving: false, reading: false, generation: 0 };
+const ALARM_DATABASE_PATH = `${ALARM_COLLECTION_PATH}/database`;
+const ALARM_DATABASE_SOURCES = {
+  local: "本机配置",
+  existing: "沿用现有配置",
+  unconfigured: "待配置",
+  unreadable: "无法读取本机配置，请重新填写并保存密码",
+};
+const alarmDatabase = { data: null, busy: "", error: "", notice: "" };
 const RUNTIME_STATUS_ERROR_PREFIX = "读取内网端状态失败";
 const HEALTH_BOOTSTRAP_ERROR_PREFIX = "读取启动状态失败";
 
@@ -433,6 +442,110 @@ function updateAlarmCollectionPanel() {
   if (focusAction) {
     Array.from(panel.querySelectorAll("button")).find(button => button.dataset.action === focusAction && !button.disabled)
       ?.focus({ preventScroll: true });
+  }
+}
+
+function alarmDatabasePanel() {
+  return `
+    <section id="alarm-database-panel" class="panel" aria-labelledby="alarm-database-heading">
+      <div class="panel-head">
+        <div>
+          <h2 id="alarm-database-heading">告警数据库</h2>
+          <p class="muted" data-db="status">正在读取告警数据库配置…</p>
+        </div>
+      </div>
+      <p class="global-message global-message-danger" data-db="error" role="alert" hidden></p>
+      <p class="global-message global-message-info" data-db="notice" role="status" hidden></p>
+      <div data-db="retry" hidden>
+        <button class="btn btn-secondary" type="button" data-action="alarm-database-reload">重新读取</button>
+      </div>
+      <div data-db="fields" hidden>
+        <form id="alarm-database-form" class="config-form" autocomplete="off">
+          <div class="inline-fields">
+            <label><span>数据库账号</span><input name="user" autocomplete="username" maxlength="128" required></label>
+            <label><span>数据库密码</span><input name="password" type="password" autocomplete="new-password" maxlength="512"></label>
+            <label><span>数据库名称</span><input name="database" maxlength="64" required></label>
+            <label><span>端口</span><input name="port" type="number" inputmode="numeric" min="1" max="65535" step="1" required></label>
+            <label><span>字符集</span><input name="charset" maxlength="32" required></label>
+          </div>
+          <div class="action-bar"><button class="btn btn-primary" type="submit">保存数据库配置</button></div>
+        </form>
+      </div>
+    </section>`;
+}
+
+function updateAlarmDatabasePanel({ fill = false } = {}) {
+  const panel = document.getElementById("alarm-database-panel");
+  if (!panel) return;
+  const part = (name) => panel.querySelector(`[data-db="${name}"]`);
+  const { data, busy, error, notice } = alarmDatabase;
+  const scopes = data?.scopes.map((code) => code === "110" ? "110站" : code + "楼").join("、");
+  part("status").textContent = data ? [
+    ALARM_DATABASE_SOURCES[data.source],
+    scopes ? `采集楼栋 ${scopes}` : "尚未启用采集楼栋",
+  ].join(" · ") : busy === "read" ? "正在读取告警数据库配置…" : "配置未读取";
+  part("error").hidden = !error;
+  part("error").textContent = error;
+  part("notice").hidden = !notice;
+  part("notice").textContent = notice;
+  part("retry").hidden = Boolean(data) || !error || Boolean(busy);
+  part("fields").hidden = !data;
+  if (!data) return;
+
+  const form = panel.querySelector("form");
+  const button = form.querySelector('button[type="submit"]');
+  for (const control of form.elements) control.disabled = Boolean(busy);
+  button.textContent = busy === "save" ? "正在保存…" : "保存数据库配置";
+  form.elements.password.required = !data.password_saved;
+  form.elements.password.placeholder = data.password_saved ? "已保存，留空保留现有密码" : "请输入数据库密码";
+  if (fill) {
+    for (const name of ["user", "database", "port", "charset"]) form.elements[name].value = data[name];
+    form.elements.password.value = "";
+  }
+}
+
+async function loadAlarmDatabase() {
+  if (alarmDatabase.busy) return;
+  alarmDatabase.busy = "read";
+  alarmDatabase.error = "";
+  alarmDatabase.notice = "";
+  updateAlarmDatabasePanel();
+  try {
+    alarmDatabase.data = await api(ALARM_DATABASE_PATH, {
+      headers: ALARM_COLLECTION_HEADERS, cache: "no-store", timeoutMs: 4000,
+    });
+  } catch (error) {
+    alarmDatabase.data = null;
+    alarmDatabase.error = error.message || "读取告警数据库配置失败";
+  } finally {
+    alarmDatabase.busy = "";
+    updateAlarmDatabasePanel({ fill: true });
+  }
+}
+
+async function saveAlarmDatabase(form) {
+  if (alarmDatabase.busy || !alarmDatabase.data) return;
+  const { user, password, database, port, charset } = form.elements;
+  const payload = { user: user.value.trim(), database: database.value.trim(), port: Number(port.value), charset: charset.value.trim() };
+  if (password.value) payload.password = password.value;
+  alarmDatabase.busy = "save";
+  alarmDatabase.error = "";
+  alarmDatabase.notice = "";
+  updateAlarmDatabasePanel();
+  let saved = false;
+  try {
+    alarmDatabase.data = await api(ALARM_DATABASE_PATH, {
+      method: "PUT", headers: ALARM_COLLECTION_HEADERS, cache: "no-store",
+      body: JSON.stringify(payload), timeoutMs: 7000,
+    });
+    saved = true;
+    alarmDatabase.notice = "数据库配置已保存，将在下一轮采集时使用。";
+    void loadAlarmCollection();
+  } catch (error) {
+    alarmDatabase.error = error.message || "保存告警数据库配置失败，请重试";
+  } finally {
+    alarmDatabase.busy = "";
+    updateAlarmDatabasePanel({ fill: saved });
   }
 }
 
@@ -937,6 +1050,7 @@ function renderConfig() {
   const paths = common.paths || {};
   return `
     ${alarmCollectionPanel()}
+    ${alarmDatabasePanel()}
     <section class="panel">
       <div class="panel-head">
         <div>
@@ -1009,6 +1123,9 @@ function renderConfig() {
 function render() {
   const app = document.getElementById("app");
   if (!app) return;
+  // Overall console refreshes retain the database form node and its unsaved inputs.
+  const databasePanel = state.view === "config" ? document.getElementById("alarm-database-panel") : null;
+  const active = document.activeElement;
   app.innerHTML = `
     <div class="app-shell internal-shell">
       <header class="ops-top-nav">
@@ -1031,6 +1148,12 @@ function render() {
       <main class="internal-main">${state.view === "config" ? renderConfig() : renderStatus()}</main>
     </div>
   `;
+  if (databasePanel) {
+    document.getElementById("alarm-database-panel").replaceWith(databasePanel);
+    if (databasePanel.contains(active)) active.focus({ preventScroll: true });
+  } else if (state.view === "config") {
+    updateAlarmDatabasePanel({ fill: true });
+  }
   document.body.classList.remove("app-boot-pending");
   const overlay = document.getElementById("app-boot-overlay");
   if (overlay) overlay.classList.add("is-hidden");
@@ -1096,6 +1219,7 @@ async function handleAction(event) {
     history.replaceState(null, "", state.view === "config" ? "/internal/config" : "/internal/status");
     render();
     if (state.view === "config") {
+      void loadAlarmDatabase();
       if (!state.config) await refreshAll({ silent: true });
       else void loadAlarmCollection();
     }
@@ -1111,6 +1235,10 @@ async function handleAction(event) {
   }
   if (action === "alarm-collection-reload") {
     await loadAlarmCollection();
+    return;
+  }
+  if (action === "alarm-database-reload") {
+    await loadAlarmDatabase();
     return;
   }
   try {
@@ -1188,6 +1316,11 @@ async function handleAction(event) {
 }
 
 async function handleSubmit(event) {
+  if (event.target.id === "alarm-database-form") {
+    event.preventDefault();
+    await saveAlarmDatabase(event.target);
+    return;
+  }
   if (event.target.id !== "config-form") return;
   event.preventDefault();
   try {
@@ -1214,6 +1347,7 @@ document.addEventListener("submit", handleSubmit);
 
 render();
 refreshAll({ silent: true });
+if (state.view === "config") void loadAlarmDatabase();
 setInterval(() => {
   // Settings refresh explicitly so polling cannot replace unsaved form values.
   if (state.view === "config") void loadAlarmCollection();
