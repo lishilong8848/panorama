@@ -236,12 +236,22 @@ def _normalize_review_ui_fixed_cells(features: Dict[str, Any]) -> None:
     features["handover_log"] = handover
 
 
-def _discard_deprecated_alarm_db(
+def _migrate_alarm_snapshot_db(
     common: Dict[str, Any],
     features: Dict[str, Any],
+    legacy_alarm_export: Any,
 ) -> None:
-    common.pop("alarm_db", None)
     handover = _dict(features.get("handover_log"))
+    alarm_export = _dict(features.get("alarm_export"))
+    if "db" not in alarm_export:
+        for candidate in (common.get("alarm_db"), handover.get("alarm_db"), _dict(legacy_alarm_export).get("db")):
+            db = _dict(candidate)
+            if all(isinstance(db.get(name), str) and db[name].strip() for name in ("user", "password", "database")):
+                # Keep an existing connection together, without merging accounts from old sections.
+                alarm_export["db"] = copy.deepcopy(db)
+                features["alarm_export"] = alarm_export
+                break
+    common.pop("alarm_db", None)
     handover.pop("alarm_db", None)
     features["handover_log"] = handover
 
@@ -401,7 +411,7 @@ def _legacy_to_v3(legacy_cfg: Dict[str, Any]) -> Dict[str, Any]:
     )
     common["internal_source_sites"] = _resolve_internal_source_sites(common, features)
 
-    _discard_deprecated_alarm_db(common, features)
+    _migrate_alarm_snapshot_db(common, features, legacy_cfg.get("alarm_bitable_export"))
     _normalize_handover_rules(features)
     _apply_single_root_paths(common, features)
 
@@ -455,7 +465,7 @@ def ensure_v3_config(raw_cfg: Dict[str, Any] | None) -> Dict[str, Any]:
         features["wet_bulb_collection"] = sanitize_wet_bulb_collection_config(
             _dict(features.get("wet_bulb_collection"))
         )
-        _discard_deprecated_alarm_db(common, features)
+        _migrate_alarm_snapshot_db(common, features, raw.get("alarm_bitable_export"))
         _normalize_handover_rules(features)
         _apply_single_root_paths(common, features)
         cfg["common"] = common

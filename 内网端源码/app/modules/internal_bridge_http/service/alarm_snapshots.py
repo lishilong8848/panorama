@@ -13,7 +13,11 @@ from pathlib import Path
 from app.shared.utils.atomic_file import atomic_write_text
 from app.shared.utils.runtime_temp_workspace import resolve_runtime_state_root
 
-from app.modules.alarm_export.repository.alarm_snapshot_repository import AlarmSnapshotRepository, enabled_sites
+from app.modules.alarm_export.repository.alarm_snapshot_repository import (
+    AlarmSnapshotConfigurationError,
+    AlarmSnapshotRepository,
+    enabled_sites,
+)
 from .alarm_device import Device, manual_key
 
 INTERVAL = 10
@@ -229,14 +233,15 @@ class AlarmSnapshots:
                                 pending[scope] = generation, pool.submit(
                                     self._sample, container, repo, source, scope, host, generation,
                                 )
-                except Exception:
+                except Exception as exc:
                     with self._lock:
                         if generation != self._generation:
                             continue
                         self._latest.clear()
                         for scope in sites or self._status:
                             self._fail_locked(scope, "configuration")
-                    container.add_system_log("[告警联动] 采集配置不可用，本轮跳过", suppress_alert_upload=True)
+                    detail = f"（{exc}）" if isinstance(exc, AlarmSnapshotConfigurationError) else ""
+                    container.add_system_log(f"[告警联动] 采集配置不可用，本轮跳过{detail}", suppress_alert_upload=True)
                 self._wake.wait(INTERVAL - (time.monotonic() - start) % INTERVAL)
 
     def _sample(self, container, repo, source: str, scope: str, host: str, generation=None) -> None:

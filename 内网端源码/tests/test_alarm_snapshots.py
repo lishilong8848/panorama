@@ -25,8 +25,12 @@ from fastapi.testclient import TestClient
 
 from app.bootstrap.app_factory import _install_alarm_collection_routes
 from app.bootstrap.container import AppContainer
-from app.config.config_adapter import adapt_runtime_config
-from app.modules.alarm_export.repository.alarm_snapshot_repository import AlarmSnapshotRepository, enabled_sites
+from app.config.config_adapter import adapt_runtime_config, ensure_v3_config
+from app.modules.alarm_export.repository.alarm_snapshot_repository import (
+    AlarmSnapshotConfigurationError,
+    AlarmSnapshotRepository,
+    enabled_sites,
+)
 from app.modules.internal_bridge_http.api.routes import router
 from app.modules.internal_bridge_http.service import alarm_snapshots as collector
 from app.modules.internal_bridge_http.service.alarm_snapshots import AlarmSnapshots, INTERVAL
@@ -62,6 +66,45 @@ def test_runtime_config_and_deployment_dependencies():
     lock = Path(__file__).resolve().parents[1] / "runtime_dependency_lock.json"
     packages = json.loads(lock.read_text(encoding="utf-8"))["packages"]
     assert {"pymysql", "cryptography"} <= specs & {v["import_name"] for v in packages if v["version"]}
+
+
+@pytest.mark.parametrize("position", ["common", "handover", "legacy_export", "before_v3"])
+def test_existing_alarm_db_is_reused_by_collection_and_kept_private(position):
+    from app.bootstrap.app_factory import _internal_config_for_disk, _internal_config_payload, _merge_internal_config_payload
+
+    db = config()["alarm_export"]["db"]
+    raw = {"version": 3, "common": {"deployment": {"role_mode": "internal"}}, "features": {}}
+    if position == "common":
+        raw["common"]["alarm_db"] = db
+    elif position == "handover":
+        raw["features"]["handover_log"] = {"alarm_db": db}
+    elif position == "before_v3":
+        raw = {"alarm_bitable_export": {"db": db}}
+    else:
+        raw["alarm_bitable_export"] = {"db": db}
+    saved = ensure_v3_config(raw)
+    assert saved["features"]["alarm_export"]["db"] == db
+    assert "alarm_db" not in saved["common"]
+    assert "alarm_db" not in saved["features"]["handover_log"]
+    public = _internal_config_payload(saved)
+    assert "alarm_export" not in public["features"]
+    reread = _internal_config_for_disk(_merge_internal_config_payload(saved, public))
+    assert reread["features"]["alarm_export"]["db"] == db
+    assert AlarmSnapshotRepository(adapt_runtime_config(reread)).db["port"] == db["port"]
+
+
+def test_explicit_new_database_config_is_not_replaced_by_an_old_account():
+    old_db = config()["alarm_export"]["db"]
+    current_db = {"user": "new-private-account", "password": "new-private-password"}
+    runtime = adapt_runtime_config({
+        "version": 3,
+        "common": {"alarm_db": old_db},
+        "features": {"alarm_export": {"db": current_db}},
+    })
+    assert runtime["alarm_export"]["db"] == current_db
+    with pytest.raises(AlarmSnapshotConfigurationError, match="缺少数据库名称$") as report:
+        AlarmSnapshotRepository(runtime)
+    assert "new-private" not in str(report.value)
 
 
 def test_console_save_keeps_private_db_and_restrictions_without_returning_or_accepting_them():
@@ -572,6 +615,24 @@ def test_console_toggles_immediately_and_restores_setting_on_restart(tmp_path, m
     finally:
         service.stop()
         container.alarm_snapshots.stop()
+
+
+def test_collection_logs_safe_missing_fields_before_any_db_connection(tmp_path, monkeypatch):
+    container, _ = collection_settings(tmp_path, monkeypatch)
+    container.runtime_config["alarm_export"]["db"] = {"user": "private-user", "password": "private-password"}
+    connect = Mock(side_effect=AssertionError("Incomplete configuration must not connect"))
+    monkeypatch.setattr(pymysql, "connect", connect)
+    service = container.alarm_snapshots
+    service.start(container)
+    try:
+        service.configure(container, True)
+        wait_collection(lambda: container.add_system_log.called)
+        assert service.local_status()["A"]["last_error"] == "configuration"
+        assert "采集配置不可用，本轮跳过（告警数据库连接缺少数据库名称）" in str(container.add_system_log.call_args_list)
+        assert "private-" not in str(container.add_system_log.call_args_list)
+        connect.assert_not_called()
+    finally:
+        service.stop()
 
 
 def test_rapid_off_on_discards_an_inflight_sample_and_keeps_one_worker(tmp_path, monkeypatch):

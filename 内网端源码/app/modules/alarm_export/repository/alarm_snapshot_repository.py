@@ -92,15 +92,25 @@ def _row(record: dict, table: str, key: str, mode: str) -> dict:
     return row
 
 
+class AlarmSnapshotConfigurationError(ValueError):
+    """Configuration failure safe to display in the local console."""
+
+
 class AlarmSnapshotRepository(AlarmEventRepository):
     def __init__(self, runtime: dict):
-        export = runtime.get("alarm_export", {})
-        if "db" not in export:
-            export = runtime.get("alarm_bitable_export", {})
+        export = runtime.get("alarm_export")
+        if not isinstance(export, dict) or "db" not in export:
+            export = runtime.get("alarm_bitable_export")
+        export = export if isinstance(export, dict) else {}
+        db = export.get("db")
+        db = db if isinstance(db, dict) else {}
+        missing = [
+            label for name, label in (("user", "数据库账号"), ("password", "数据库密码"), ("database", "数据库名称"))
+            if not isinstance(db.get(name), str) or not db[name].strip()
+        ]
+        if missing:
+            raise AlarmSnapshotConfigurationError("告警数据库连接缺少" + "、".join(missing))
         super().__init__(runtime, export)
-        db = export.get("db", {})
-        if not all(isinstance(db.get(k), str) and db[k].strip() for k in ("user", "password", "database")):
-            raise ValueError("未配置告警数据库连接")
         self.db = self._normalize_db_cfg()
 
     def _connect(self, host: str):
