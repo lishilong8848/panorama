@@ -126,6 +126,15 @@
     "feishu_auth": {}
   },
   "features": {
+    "alarm_export": {
+      "db": {
+        "user": "gj",
+        "password": "xbrother",
+        "database": "fss",
+        "port": 3306,
+        "charset": "utf8mb3"
+      }
+    },
     "inspection_data": {
       "enabled": true,
       "download": {
