@@ -62,7 +62,7 @@ from app.modules.report_pipeline.service.scheduler_state_presenter import (
     present_scheduler_overview_summary,
     present_scheduler_state,
 )
-from app.modules.feishu.service.feishu_token_manager import FeishuTokenConnectTimeout
+from app.modules.feishu.service.feishu_token_manager import is_feishu_connection_interruption
 from app.modules.report_pipeline.service.job_service import JobBusyError, PrewriteJobRetry, TaskEngineUnavailableError
 from app.modules.report_pipeline.service.monthly_cache_continue_service import run_monthly_from_file_items
 from app.modules.report_pipeline.service.orchestrator_service import OrchestratorService
@@ -2352,8 +2352,8 @@ def _run_external_chiller_mode_upload_shared_flow(
         if result.get("status") == "ok":
             repository.put_runtime_kv(state_namespace, state_key, {"versions": versions, "completed_sources": source_versions})
         return result
-    except FeishuTokenConnectTimeout as exc:
-        if write_started:
+    except Exception as exc:
+        if write_started or not is_feishu_connection_interruption(exc):
             raise
         raise PrewriteJobRetry(str(exc)) from exc
 

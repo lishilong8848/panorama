@@ -8,6 +8,10 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from app.shared.utils.atomic_file import atomic_write_text
+from app.shared.utils.runtime_temp_workspace import resolve_runtime_state_root
 
 from app.modules.alarm_export.repository.alarm_snapshot_repository import AlarmSnapshotRepository, enabled_sites
 from .alarm_device import Device, manual_key
@@ -18,9 +22,16 @@ _PULL_PREFIX = b"GET /api/internal-bridge/alarm-snapshots\n"
 
 
 class AlarmSnapshots:
-    def __init__(self):
+    def __init__(self, settings_path: Path | None = None):
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._settings_path = settings_path
+        self._settings = None
+        self._settings_error = False
+        self._identity_error = False
+        self._runtime_started = False
+        self._generation = 0
         self._thread = None
         self._latest = {}
         self._nonces = {}
@@ -37,37 +48,145 @@ class AlarmSnapshots:
         self._latest.pop(scope, None)
         self._status.setdefault(scope, {"last_success_at": None})["last_error"] = reason
 
-    def start(self, container) -> None:
-        if os.getenv("LIGHTHOUSE_ALARM_BRIDGE_ENABLED") != "1":
+    def _path(self, container) -> Path:
+        if self._settings_path is None:
+            self._settings_path = resolve_runtime_state_root(
+                runtime_config=container.runtime_config,
+            ) / "alarm-collection.json"
+        return self._settings_path
+
+    def _load_settings(self, container) -> None:
+        self._settings_error = False
+        try:
+            saved = json.loads(self._path(container).read_text(encoding="utf-8"))
+            if (not isinstance(saved, dict) or type(saved.get("enabled")) is not bool
+                    or type(saved.get("device_pairing", False)) is not bool):
+                raise ValueError("无效的告警采集设置")
+        except FileNotFoundError:
+            saved = {"enabled": os.getenv("LIGHTHOUSE_ALARM_BRIDGE_ENABLED") == "1"}
+        except (OSError, ValueError):
+            saved = {"enabled": False}
+            self._settings_error = True
+        self._settings = {"enabled": saved["enabled"], "device_pairing": saved.get("device_pairing", False)}
+
+    def _mode(self) -> str:
+        if self._settings["device_pairing"]:
+            return "pairing"
+        try:
+            return "legacy" if manual_key() else "pairing"
+        except ValueError:
+            return "legacy_invalid"
+
+    def _console_status(self, container) -> dict:
+        enabled = self._settings["enabled"]
+        sites = self._sites(container)
+        now = time.time()
+        ready = sorted(scope for scope, (host, snapshot) in self._latest.items()
+                       if sites.get(scope) == host and 0 <= now - snapshot["sampled_at"] <= MAX_AGE)
+        failed = sorted(scope for scope in sites if self._status.get(scope, {}).get("last_error"))
+        if self._settings_error:
+            state = "config_error"
+        elif not enabled:
+            state = "disabled"
+        elif not self._runtime_started or not container.runtime_services_armed:
+            state = "waiting_runtime"
+        elif self._identity_error:
+            state = "identity_error"
+        elif container.runtime_config.get("internal_bridge_http", {}).get("enabled") is not True:
+            state = "bridge_off"
+        elif not sites:
+            state = "no_sites"
+        elif failed:
+            state = "partial" if ready else "sample_error"
+        else:
+            state = "ready" if ready else "starting"
+        return {
+            "enabled": enabled, "state": state, "mode": self._mode(),
+            "last_sample_at": max((self._latest[code][1]["sampled_at"] for code in ready), default=None),
+            "scopes": ready, "failed_scopes": failed,
+        }
+
+    def console_status(self, container) -> dict:
+        with self._lock:
+            if self._settings is None:
+                self._load_settings(container)
+            return self._console_status(container)
+
+    def configure(self, container, enabled: bool, *, device_pairing: bool = False) -> dict:
+        with self._lock:
+            if self._settings is None:
+                self._load_settings(container)
+            updated = {"enabled": enabled, "device_pairing": device_pairing or self._settings["device_pairing"]}
+            pairing_changed = self._settings["device_pairing"] != updated["device_pairing"]
+            if updated != self._settings or self._settings_error or not self._path(container).is_file():
+                atomic_write_text(self._path(container), json.dumps(updated) + "\n", allow_overwrite_fallback=False)
+            self._settings, self._settings_error = updated, False
+            if pairing_changed:
+                self._clear_samples()
+            self._reconcile(container)
+            return self._console_status(container)
+
+    def _clear_samples(self) -> None:
+        # Existing database reads may finish, but their results cannot enter the next session.
+        self._generation += 1
+        self._latest.clear()
+        self._status.clear()
+        self._key = b""
+        self._device = None
+
+    def _reconcile(self, container) -> None:
+        if not self._runtime_started or not self._settings["enabled"]:
+            self._clear_samples()
+            self._wake.set()
             return
+        if self._thread and self._thread.is_alive() and self._stop.is_set():
+            return  # The exiting worker will reconcile after all of its reads have drained.
+        if self._key or self._device:
+            return
+        self._identity_error = False
         source = os.getenv("LIGHTHOUSE_ALARM_SOURCE", "nantong")
         try:
             if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", source):
-                raise ValueError
-            key = manual_key()
-            device = None if key else Device('internal')
-        except (OSError,KeyError,ValueError):
+                raise ValueError("无效的告警来源")
+            key = None if self._settings["device_pairing"] else manual_key()
+            self._device = None if key else Device("internal")
+            self._key = key or b""
+        except (OSError, KeyError, ValueError):
+            self._identity_error = True
             container.add_system_log("[告警联动] 连接身份或站点配置无效，采集未启动", suppress_alert_upload=True)
             return
-        with self._lock:
-            if self._thread and self._thread.is_alive():
-                return
-            self._key = key or b""
-            self._device = device
+        if not self._thread or not self._thread.is_alive():
             self._stop.clear()
-            self._thread = threading.Thread(target=self._loop, args=(container, source),
+            self._thread = threading.Thread(target=self._run, args=(container, source),
                                             daemon=True, name="alarm-snapshots")
             self._thread.start()
+        self._wake.set()
+
+    def start(self, container) -> None:
+        with self._lock:
+            self._runtime_started = True
+            if not (self._key or self._device):
+                self._load_settings(container)
+            self._reconcile(container)
 
     def stop(self) -> None:
         with self._lock:
+            self._runtime_started = False
             self._stop.set()
-            self._latest.clear()
-            self._key = b""
-            self._device = None
+            self._clear_samples()
+            self._wake.set()
             thread = self._thread
         if thread:
             thread.join(timeout=3)
+
+    def _run(self, container, source: str) -> None:
+        try:
+            self._loop(container, source)
+        finally:
+            with self._lock:
+                if self._stop.is_set() and self._runtime_started:
+                    self._thread = None
+                    self._reconcile(container)
 
     @staticmethod
     def _sites(container) -> dict:
@@ -81,34 +200,51 @@ class AlarmSnapshots:
         pending = {}
         with ThreadPoolExecutor(max_workers=7, thread_name_prefix="alarm-db") as pool:
             while not self._stop.is_set():
+                with self._lock:
+                    self._wake.clear()
+                    if self._stop.is_set():
+                        break
+                    collecting = bool(self._key or self._device)
+                    generation = self._generation
+                if not collecting:
+                    self._wake.wait()
+                    continue
                 start = time.monotonic()
                 sites = {}
                 try:
                     sites = self._sites(container)
                     with self._lock:
+                        if generation != self._generation:
+                            continue
                         for scope in self._latest.keys() - sites.keys():
                             del self._latest[scope]
-                    if sites:
-                        repo = AlarmSnapshotRepository(container.runtime_config)
-                        for scope, host in sites.items():
-                            if scope in pending and not pending[scope].done():
-                                with self._lock:
-                                    if not pending[scope].done():
+                        if sites:
+                            repo = AlarmSnapshotRepository(container.runtime_config)
+                            for scope, host in sites.items():
+                                old = pending.get(scope)
+                                if old and not old[1].done():
+                                    if old[0] == generation:
                                         self._fail_locked(scope, "timeout")
-                                continue
-                            pending[scope] = pool.submit(self._sample, container, repo, source, scope, host)
+                                    continue
+                                pending[scope] = generation, pool.submit(
+                                    self._sample, container, repo, source, scope, host, generation,
+                                )
                 except Exception:
                     with self._lock:
+                        if generation != self._generation:
+                            continue
                         self._latest.clear()
                         for scope in sites or self._status:
                             self._fail_locked(scope, "configuration")
                     container.add_system_log("[告警联动] 采集配置不可用，本轮跳过", suppress_alert_upload=True)
-                # 与交接窗口、报表调度分离，错过的轮次不补跑。
-                self._stop.wait(INTERVAL - (time.monotonic() - start) % INTERVAL)
+                self._wake.wait(INTERVAL - (time.monotonic() - start) % INTERVAL)
 
-    def _sample(self, container, repo, source: str, scope: str, host: str) -> None:
-        if self._stop.is_set():
-            return
+    def _sample(self, container, repo, source: str, scope: str, host: str, generation=None) -> None:
+        with self._lock:
+            if generation is None:
+                generation = self._generation
+            if self._stop.is_set() or generation != self._generation:
+                return
         sampled_at = int(time.time())
         try:
             rows = repo.latest(host, sampled_at)
@@ -118,7 +254,7 @@ class AlarmSnapshots:
             if not 0 <= time.time() - sampled_at < INTERVAL:
                 raise TimeoutError("采集超时")
             with self._lock:
-                if not self._stop.is_set():
+                if generation == self._generation and not self._stop.is_set():
                     self._latest[scope] = host, snapshot
                     self._status[scope] = {"last_success_at": int(time.time()), "last_error": ""}
         except Exception as exc:
@@ -129,6 +265,8 @@ class AlarmSnapshots:
             else:
                 reason = "db_error"
             with self._lock:
+                if generation != self._generation or self._stop.is_set():
+                    return
                 self._fail_locked(scope, reason)
             container.add_system_log(f"[告警联动] {scope} 本轮采集不可用，已丢弃快照 ({reason})",
                                      suppress_alert_upload=True)

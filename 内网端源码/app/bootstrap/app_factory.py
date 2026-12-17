@@ -9,10 +9,12 @@ import threading
 from datetime import datetime, timedelta
 from ipaddress import ip_address
 from typing import Any, Dict
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, StrictBool
 
 from app.bootstrap.container import build_container
 from app.config.config_adapter import normalize_role_mode, adapt_runtime_config
@@ -43,6 +45,9 @@ from handover_log_module.service.monthly_event_report_service import MonthlyEven
 from pipeline_utils import get_app_dir, get_app_root_dir
 
 
+_ALARM_COLLECTION_PATH = "/api/console/alarm-collection"
+
+
 _EXTERNAL_REVIEW_ALLOWED_PREFIXES = (
     "/handover/review/",
     "/api/handover/review/",
@@ -65,6 +70,7 @@ _ROLE_SELECTION_ALLOWED_EXACT = {
     "/api/logs/system",
     "/api/runtime/activate-startup",
     "/api/runtime/exit-current",
+    _ALARM_COLLECTION_PATH,
 }
 _ROLE_SELECTION_ALLOWED_PREFIXES = (
     "/assets/",
@@ -120,6 +126,59 @@ def _is_lan_console_client(request: Request) -> bool:
     if not request_host:
         return True
     return _is_private_or_link_local_host(request_host) or request_host == client_host
+
+
+class AlarmCollectionUpdate(BaseModel):
+    enabled: StrictBool
+    device_pairing: StrictBool = False
+
+
+def _require_alarm_collection_console(request: Request):
+    headers = request.headers
+    host = request.url.hostname or ""
+    if (not _is_lan_console_client(request)
+            or not (_is_loopback_client(host) or _is_private_or_link_local_host(host))
+            or headers.get("x-alarm-console") != "1"
+            or any(name in headers for name in ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"))):
+        raise HTTPException(403, detail="请从内网端控制台操作告警采集。")
+
+    if request.method == "PUT":
+        base = request.url
+        default_port = 443 if base.scheme == "https" else 80
+        try:
+            origin = urlsplit(headers.get("origin", ""))
+            same_origin = (
+                origin.scheme == base.scheme and origin.hostname == host
+                and (origin.port or default_port) == (base.port or default_port)
+                and not (origin.username or origin.password or origin.path or origin.query or origin.fragment)
+            )
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            raise HTTPException(403, detail="请在内网端控制台页面启停告警采集。")
+
+    container = request.app.state.container
+    if container.runtime_config.get("deployment", {}).get("role_mode") != "internal":
+        raise HTTPException(409, detail="告警采集开关仅在内网端可用。")
+    return container
+
+
+def _install_alarm_collection_routes(app: FastAPI) -> None:
+    @app.get(_ALARM_COLLECTION_PATH, include_in_schema=False)
+    def alarm_collection_status(request: Request):
+        container = _require_alarm_collection_console(request)
+        return JSONResponse(container.alarm_snapshots.console_status(container),
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.put(_ALARM_COLLECTION_PATH, include_in_schema=False)
+    def set_alarm_collection(payload: AlarmCollectionUpdate, request: Request):
+        container = _require_alarm_collection_console(request)
+        try:
+            status = container.alarm_snapshots.configure(container, payload.enabled,
+                                                         device_pairing=payload.device_pairing)
+        except OSError:
+            raise HTTPException(503, detail="告警采集设置保存失败，请检查内网端运行目录权限后重试。") from None
+        return JSONResponse(status, headers={"Cache-Control": "private, no-store"})
 
 
 def _is_externally_allowed_path(path: str) -> bool:
@@ -1759,6 +1818,8 @@ def create_app(*, enable_lifespan: bool = True) -> FastAPI:
     @app.get("/")
     def root_redirect() -> Response:
         return RedirectResponse(url="/internal/status", status_code=307)
+
+    _install_alarm_collection_routes(app)
 
     @app.get("/index.html", response_class=HTMLResponse)
     @app.get("/internal", response_class=HTMLResponse)

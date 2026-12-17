@@ -1,11 +1,15 @@
+import ssl
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
+from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
 
 from app.core.app_state import AppStateRepository
 from app.modules.feishu.service.feishu_token_manager import FeishuTokenConnectTimeout
+from app.modules.feishu.service.bitable_target_resolver import BitableTargetResolver
 from app.modules.report_pipeline.api import routes
 from app.modules.report_pipeline.service import job_service
 
@@ -55,7 +59,14 @@ def _wait_for_backoff(job):
     assert job.wait_reason == "waiting:feishu_auth"
 
 
-def test_waiting_job_survives_restart_and_reads_latest_batch(tmp_path, monkeypatch):
+def _tls_eof():
+    return requests.exceptions.SSLError(MaxRetryError(
+        None, "/fields", reason=Urllib3SSLError(ssl.SSLEOFError(8, "test unexpected EOF")),
+    ))
+
+
+@pytest.mark.parametrize("error_factory", [lambda: FeishuTokenConnectTimeout("token connect timeout"), _tls_eof])
+def test_waiting_job_survives_restart_and_reads_latest_batch(tmp_path, monkeypatch, error_factory):
     container = _container(tmp_path, monkeypatch, [
         _selection("2026-11-11 13:10"), _selection("2026-11-11 13:20"),
     ])
@@ -64,7 +75,7 @@ def test_waiting_job_survives_restart_and_reads_latest_batch(tmp_path, monkeypat
     def run(self, *, source_units, before_write, **kwargs):
         path = source_units[0]["file_path"]
         if path == "1310.json":
-            raise FeishuTokenConnectTimeout("token connect timeout")
+            raise error_factory()
         before_write()
         uploads.append(path)
         return {"status": "ok"}
@@ -151,20 +162,43 @@ def test_scheduled_upload_waits_for_same_batch_and_skips_completed_batch(tmp_pat
     upload.assert_called_once()
 
 
-@pytest.mark.parametrize("after_write", [False, True])
-def test_non_retryable_errors_remain_terminal(tmp_path, monkeypatch, after_write):
+@pytest.mark.parametrize("after_write,error_factory", [
+    (True, _tls_eof),
+    (True, lambda: FeishuTokenConnectTimeout("token timed out after a write attempt")),
+    (False, lambda: RuntimeError("invalid credentials")),
+    (False, lambda: requests.exceptions.SSLError(ssl.SSLCertVerificationError(1, "invalid certificate"))),
+])
+def test_non_retryable_errors_remain_terminal(tmp_path, monkeypatch, after_write, error_factory):
     container = _container(tmp_path, monkeypatch, [_selection("2026-11-11 13:20")])
 
     def run(self, *, before_write, **kwargs):
         if after_write:
             before_write()
-            raise FeishuTokenConnectTimeout("token timed out after a write attempt")
-        raise RuntimeError("invalid credentials")
+        raise error_factory()
 
     monkeypatch.setattr(routes.ChillerModeUploadService, "continue_from_source_units", run)
-    with pytest.raises(FeishuTokenConnectTimeout if after_write else RuntimeError) as failure:
+    with pytest.raises(type(error_factory())) as failure:
         routes._run_chiller_mode_job(container, lambda _: None, scheduled=False)
     assert not isinstance(failure.value, job_service.PrewriteJobRetry)
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_field_probe_only_propagates_transport_error_for_opted_in_callers(monkeypatch, opt_in):
+    resolver = BitableTargetResolver(app_id="test-app", app_secret="test-secret",
+                                    propagate_connection_interruption=opt_in)
+    client = Mock()
+    client.refresh_token.return_value = "fake-token"
+    client._request_with_retry.side_effect = _tls_eof()
+    monkeypatch.setattr(resolver, "_new_wiki_client", lambda: client)
+    args = {"configured_app_token": "test-base", "table_id": "test-table", "force_refresh": True}
+    if opt_in:
+        with pytest.raises(requests.exceptions.SSLError):
+            resolver.resolve_token_pair_preview(**args)
+        client._request_with_retry.assert_called_once()
+        method, url = client._request_with_retry.call_args.args
+        assert method == "GET" and url.endswith("/test-table/fields")
+    else:
+        assert resolver.resolve_token_pair_preview(**args)["target_kind"] == "probe_error"
 
 
 def test_deferred_job_expires_without_another_write_or_early_notification(tmp_path, monkeypatch):

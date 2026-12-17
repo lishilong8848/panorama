@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -48,6 +50,45 @@ def test_worker_persists_result_before_emitting_to_stdout(tmp_path, monkeypatch)
         "--payload-file", str(payload), "--result-file", str(receipt),
     ]) == 0
     assert json.loads(receipt.read_text(encoding="utf-8"))["ok"] is True
+
+
+@pytest.mark.parametrize("receipt_kind", ["valid", "wrong_handler", "missing"])
+def test_wet_bulb_uses_matching_disk_receipt_when_stdout_result_is_missing(tmp_path, monkeypatch, receipt_kind):
+    from app.modules.report_pipeline.service import job_service
+
+    def spawn(command, **kwargs):
+        receipt = Path(command[command.index("--result-file") + 1])
+        assert not receipt.exists()
+        if receipt_kind != "missing":
+            receipt.write_text(json.dumps({
+                "type": "result", "stage_id": "main",
+                "handler": "wet_bulb_collection_run" if receipt_kind == "valid" else "another_handler",
+                "ok": True, "payload": {"status": "ok", "uploaded_buildings": ["A楼", "B楼", "C楼", "D楼", "E楼"]},
+            }), encoding="utf-8")
+        process = Mock(pid=123, returncode=0, stdout=io.StringIO(""), stderr=io.StringIO(""))
+        process.wait.return_value = process.poll.return_value = 0
+        return process
+
+    monkeypatch.setattr(job_service.subprocess, "Popen", spawn)
+    service = JobService()
+    monkeypatch.setattr(service, "_ensure_worker_runtime_ready", lambda *_: "python")
+    notify_config = Mock(return_value=(False, "", 0))
+    monkeypatch.setattr(service, "_job_failure_notify_config", notify_config)
+    monkeypatch.setattr(service, "_get_current_network_state",
+                        lambda: {"mode": "external_only", "external_reachable": True})
+    service.configure_task_engine(runtime_config={"paths": {"runtime_state_root": str(tmp_path)}}, app_dir=tmp_path)
+    try:
+        job = service.start_worker_job("湿球温度定时采集", worker_handler="wet_bulb_collection_run", worker_payload={})
+        finished = service.wait_job(job.job_id, timeout_sec=5)
+        if receipt_kind == "valid":
+            assert finished.status == "success"
+            assert len(finished.result["uploaded_buildings"]) == 5
+            notify_config.assert_not_called()
+        else:
+            assert finished.status == "failed"
+            assert "无明确错误结果" in finished.error
+    finally:
+        service.shutdown_task_engine()
 
 
 def test_app_state_health_snapshot_is_cached_and_marks_large_counts_approximate(tmp_path: Path) -> None:

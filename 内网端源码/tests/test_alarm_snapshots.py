@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import socket
@@ -22,10 +23,12 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from app.bootstrap.app_factory import _install_alarm_collection_routes
 from app.bootstrap.container import AppContainer
 from app.config.config_adapter import adapt_runtime_config
 from app.modules.alarm_export.repository.alarm_snapshot_repository import AlarmSnapshotRepository, enabled_sites
 from app.modules.internal_bridge_http.api.routes import router
+from app.modules.internal_bridge_http.service import alarm_snapshots as collector
 from app.modules.internal_bridge_http.service.alarm_snapshots import AlarmSnapshots, INTERVAL
 from app.shared.runtime_dependency_spec import normalized_runtime_dependency_specs
 
@@ -469,6 +472,166 @@ def test_real_role_start_stop_and_ten_second_ticks(monkeypatch):
     assert not service._thread.is_alive() and not service._latest
     container.start_handover_scheduler.assert_not_called()
     container.start_alarm_event_upload_scheduler.assert_not_called()
+
+
+COLLECTION_PATH = "/api/console/alarm-collection"
+CONSOLE_BASE = "http://127.0.0.1:18765"
+CONSOLE_HEADERS = {"X-Alarm-Console": "1", "Origin": CONSOLE_BASE}
+
+
+def collection_app(container):
+    app = FastAPI()
+    app.state.container = container
+    app.include_router(router)
+    _install_alarm_collection_routes(app)
+    return app
+
+
+def collection_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("LIGHTHOUSE_ALARM_BRIDGE_ENABLED", "0")
+    monkeypatch.delenv("LIGHTHOUSE_ALARM_BRIDGE_KEY", raising=False)
+    monkeypatch.delenv("LIGHTHOUSE_ALARM_SOURCE", raising=False)
+    monkeypatch.setattr(collector, "INTERVAL", 1.5)
+    monkeypatch.setattr(AlarmSnapshotRepository, "latest", Mock(return_value=[]))
+    container = host()
+    container.runtime_config["paths"] = {"runtime_state_root": str(tmp_path)}
+    return container, tmp_path / "alarm-collection.json"
+
+
+def wait_collection(predicate):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.02)
+    pytest.fail("告警采集状态未按时更新")
+
+
+def test_console_toggles_immediately_and_restores_setting_on_restart(tmp_path, monkeypatch):
+    container, path = collection_settings(tmp_path, monkeypatch)
+    service = container.alarm_snapshots
+    service.start(container)
+    app = collection_app(container)
+    try:
+        with TestClient(app, base_url=CONSOLE_BASE, client=("127.0.0.1", 44300)) as client:
+            def status():
+                response = client.get(COLLECTION_PATH, headers=CONSOLE_HEADERS)
+                assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+                return response.json()
+
+            assert status()["state"] == "disabled" and not path.exists()
+            assert client.get(COLLECTION_PATH).status_code == 403
+            assert client.put(COLLECTION_PATH, json={"enabled": True}, headers={"X-Alarm-Console":"1"}).status_code == 403
+            foreign = {**CONSOLE_HEADERS, "Origin": "http://other.test"}
+            assert client.put(COLLECTION_PATH, json={"enabled": True}, headers=foreign).status_code == 403
+            forwarded = {**CONSOLE_HEADERS, "X-Forwarded-For": "127.0.0.1"}
+            assert client.put(COLLECTION_PATH, json={"enabled": True}, headers=forwarded).status_code == 403
+            assert client.put(COLLECTION_PATH, json={"enabled": "true"}, headers=CONSOLE_HEADERS).status_code == 422
+            remote = TestClient(app, base_url=CONSOLE_BASE, client=("8.8.8.8", 44300))
+            assert remote.get(COLLECTION_PATH, headers=CONSOLE_HEADERS).status_code == 403
+            assert not path.exists() and service._thread is None
+
+            def toggle(enabled):
+                response = client.put(COLLECTION_PATH, json={"enabled": enabled}, headers=CONSOLE_HEADERS)
+                assert response.status_code == 200, response.text
+                assert response.json()["enabled"] == enabled
+                assert json.loads(path.read_text(encoding="utf-8"))["enabled"] == enabled
+                return response.json()
+
+            assert toggle(True)["mode"] == "pairing"
+            wait_collection(lambda: status()["scopes"] == ["A"])
+            worker = service._thread
+            public = client.get(PATH + "/peer").text
+            assert re.fullmatch("[0-9a-f]{64}", public)
+            calls = AlarmSnapshotRepository.latest.call_count
+            assert toggle(True)["state"] == "ready" and service._thread is worker
+            assert toggle(False)["state"] == "disabled"
+            assert status()["last_sample_at"] is None and client.get(PATH + "/peer").status_code == 403
+            time.sleep(1.65)
+            assert AlarmSnapshotRepository.latest.call_count == calls
+
+            toggle(True)
+            assert service._thread is worker and client.get(PATH + "/peer").text == public
+            wait_collection(lambda: status()["state"] == "ready")
+            service.stop()
+            container.alarm_snapshots = AlarmSnapshots()
+            container.alarm_snapshots.start(container)
+            assert wait_collection(lambda: status()["state"] == "ready")
+            assert client.get(PATH + "/peer").text == public
+            toggle(False)
+            container.alarm_snapshots.stop()
+
+            monkeypatch.setenv("LIGHTHOUSE_ALARM_BRIDGE_ENABLED", "1")
+            container.alarm_snapshots = AlarmSnapshots()
+            container.alarm_snapshots.start(container)
+            assert status()["state"] == "disabled"
+            assert container.alarm_snapshots._thread is None
+    finally:
+        service.stop()
+        container.alarm_snapshots.stop()
+
+
+def test_rapid_off_on_discards_an_inflight_sample_and_keeps_one_worker(tmp_path, monkeypatch):
+    container, _ = collection_settings(tmp_path, monkeypatch)
+    service = container.alarm_snapshots
+    old_started, release_old = threading.Event(), threading.Event()
+    returned = []
+    overlap = []
+
+    def latest(_self, _host, _stamp):
+        if not old_started.is_set():
+            old_started.set()
+            assert release_old.wait(5)
+            returned.append("old")
+            return [{"id": "discard"}]
+        if not release_old.is_set():
+            overlap.append(True)
+        returned.append("new")
+        return [{"id": "keep"}]
+
+    monkeypatch.setattr(AlarmSnapshotRepository, "latest", latest)
+    service.start(container)
+    try:
+        service.configure(container, True)
+        assert old_started.wait(4)
+        worker = service._thread
+        service.configure(container, False)
+        assert not service.public_identity() and not service._latest
+        service.configure(container, True)
+        assert service._thread is worker and not service._latest
+        release_old.set()
+        wait_collection(lambda: service.console_status(container)["state"] == "ready")
+        assert returned[:2] == ["old", "new"] and not overlap
+        assert service._latest["A"][1]["rows"] == [{"id": "keep"}]
+    finally:
+        release_old.set()
+        service.stop()
+
+
+def test_invalid_configuration_and_legacy_mode_can_be_recovered_from_console(tmp_path, monkeypatch):
+    container, path = collection_settings(tmp_path, monkeypatch)
+    path.write_text("broken JSON", encoding="utf-8")
+    monkeypatch.setenv("LIGHTHOUSE_ALARM_BRIDGE_KEY", "")
+    service = container.alarm_snapshots
+    service.start(container)
+    try:
+        with TestClient(collection_app(container), base_url=CONSOLE_BASE, client=("127.0.0.1", 44300)) as client:
+            assert service.console_status(container)["state"] == "config_error"
+            with monkeypatch.context() as blocked:
+                blocked.setattr(collector, "atomic_write_text", Mock(side_effect=PermissionError("fixture")))
+                rejected = client.put(COLLECTION_PATH, json={"enabled":True}, headers=CONSOLE_HEADERS)
+            assert rejected.status_code == 503 and service._thread is None
+            assert path.read_text(encoding="utf-8") == "broken JSON"
+            result = client.put(COLLECTION_PATH, json={"enabled":True}, headers=CONSOLE_HEADERS)
+            assert result.json()["mode"] == "legacy_invalid" and result.json()["state"] == "identity_error"
+            result = client.put(COLLECTION_PATH, json={"enabled":True,"device_pairing":True}, headers=CONSOLE_HEADERS)
+            assert result.json()["mode"] == "pairing" and os.getenv("LIGHTHOUSE_ALARM_BRIDGE_KEY") == ""
+            wait_collection(lambda: service.console_status(container)["state"] == "ready")
+    finally:
+        service.stop()
 
 
 def test_two_source_trees_over_loopback(db):

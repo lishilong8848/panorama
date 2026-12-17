@@ -55,6 +55,7 @@ _LOCAL_RETRY_REASONS = {kind.wait_reason: kind for kind in (PrewriteJobRetry, Ha
 _PREWRITE_RETRY_DELAYS = (60, 120, 300)
 _PREWRITE_RETRY_WINDOW = 1800
 _ENERGY_REPORT_HANDLER = "energy_report_upload"
+_WORKER_RECEIPT_HANDLERS = {_ENERGY_REPORT_HANDLER, "wet_bulb_collection_run"}
 _ENERGY_SOURCE_WAIT = "waiting:energy_report_source"
 
 
@@ -1642,7 +1643,7 @@ class JobService:
                         python_executable=python_executable,
                     )
                     result_path = None
-                    if normalized_handler == _ENERGY_REPORT_HANDLER:
+                    if normalized_handler in _WORKER_RECEIPT_HANDLERS:
                         result_path = self._task_engine_store.resolve_stage_result_path(job.job_id, stage.stage_id)
                         result_path.unlink(missing_ok=True)
                         command.extend(["--result-file", str(result_path)])

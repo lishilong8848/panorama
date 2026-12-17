@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 from app.modules.feishu.service.feishu_auth_resolver import resolve_feishu_auth_settings
-from app.modules.feishu.service.feishu_token_manager import FeishuTokenConnectTimeout
+from app.modules.feishu.service.feishu_token_manager import FeishuTokenConnectTimeout, is_feishu_connection_interruption
 from app.modules.feishu.service.sheets_client_runtime import FeishuSheetsClientRuntime
 
 
@@ -163,6 +163,7 @@ class BitableTargetResolver:
         request_retry_count: int = 3,
         request_retry_interval_sec: float = 1.0,
         propagate_token_connect_timeout: bool = False,
+        propagate_connection_interruption: bool = False,
     ) -> None:
         auth = resolve_feishu_auth_settings(
             {
@@ -179,6 +180,7 @@ class BitableTargetResolver:
         self.request_retry_count = max(0, int(auth.get("request_retry_count", 0) or 0))
         self.request_retry_interval_sec = max(0.0, float(auth.get("request_retry_interval_sec", 0.0) or 0.0))
         self.propagate_token_connect_timeout = propagate_token_connect_timeout
+        self.propagate_connection_interruption = propagate_connection_interruption
 
     @staticmethod
     def _now_text() -> str:
@@ -290,7 +292,8 @@ class BitableTargetResolver:
                     timeout=self.timeout,
                 )
             except Exception as exc:  # noqa: BLE001
-                if self.propagate_token_connect_timeout and isinstance(exc, FeishuTokenConnectTimeout):
+                if ((self.propagate_token_connect_timeout and isinstance(exc, FeishuTokenConnectTimeout))
+                        or (self.propagate_connection_interruption and is_feishu_connection_interruption(exc))):
                     raise
                 return {
                     "ok": False,

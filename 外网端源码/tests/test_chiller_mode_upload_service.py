@@ -5,6 +5,7 @@ import socket
 from datetime import datetime, time
 
 import pytest
+import requests
 from openpyxl import Workbook
 
 from handover_log_module.service.chiller_mode_focus_state_service import ChillerModeFocusStateService
@@ -119,6 +120,31 @@ def _write_json(path, payload, *, bom=False):
         json.dumps(payload, ensure_ascii=False, default=lambda value: value.isoformat()),
         encoding="utf-8-sig" if bom else "utf-8",
     )
+
+
+@pytest.mark.parametrize("read_step", ["list_fields", "list_record_ids"])
+def test_prewrite_disconnect_keeps_all_remote_records(tmp_path, monkeypatch, read_step):
+    source = tmp_path / "source.json"
+    _write_json(source, _payload())
+    service = ChillerModeUploadService({})
+    client = FakeClient()
+    monkeypatch.setattr(service, "_new_client", lambda *_a, **_kw: client)
+
+    def disconnect(**_kwargs):
+        raise requests.ConnectionError("simulated read disconnect")
+
+    def forbid_write():
+        pytest.fail("write barrier reached after a failed preflight read")
+
+    monkeypatch.setattr(client, read_step, disconnect)
+    with pytest.raises(requests.ConnectionError, match="simulated read disconnect"):
+        service.continue_from_source_units(
+            source_units=[{"building": "A楼", "file_path": str(source)}],
+            target_descriptor={"target_kind": "base_token_pair", "table_id": "fake-table"},
+            before_write=forbid_write,
+        )
+    assert client.events == []
+    assert client.created_rows == []
 
 
 def _write_workbook(path, sheets):

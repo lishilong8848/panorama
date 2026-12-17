@@ -73,6 +73,21 @@ const state = {
 };
 
 let refreshInFlight = false;
+const ALARM_COLLECTION_PATH = "/api/console/alarm-collection";
+const ALARM_COLLECTION_HEADERS = { "X-Alarm-Console": "1", "Content-Type": "application/json" };
+const ALARM_COLLECTION_LABELS = {
+  disabled: ["已关闭", "warning"],
+  waiting_runtime: ["等待内网端启动", "info"],
+  bridge_off: ["内网 HTTP 桥接未启用", "warning"],
+  no_sites: ["尚未启用采集楼栋", "warning"],
+  starting: ["等待首轮采集", "info"],
+  ready: ["采集正常", "success"],
+  partial: ["部分楼栋采集异常", "warning"],
+  sample_error: ["采集失败，等待重试", "danger"],
+  identity_error: ["采集身份初始化失败", "danger"],
+  config_error: ["开关配置读取异常", "danger"],
+};
+const alarmCollection = { data: null, error: "", saving: false, reading: false, generation: 0 };
 const RUNTIME_STATUS_ERROR_PREFIX = "读取内网端状态失败";
 const HEALTH_BOOTSTRAP_ERROR_PREFIX = "读取启动状态失败";
 
@@ -317,7 +332,112 @@ async function loadBuildingDetail(building, { silent = true } = {}) {
   }
 }
 
+function checkedAlarmCollection(data) {
+  if (!data || typeof data.enabled !== "boolean" || !Object.hasOwn(ALARM_COLLECTION_LABELS, data.state)
+      || !Array.isArray(data.scopes) || !Array.isArray(data.failed_scopes)) {
+    throw new Error("告警采集状态返回不完整");
+  }
+  return data;
+}
+
+async function loadAlarmCollection() {
+  if (alarmCollection.reading || alarmCollection.saving) return;
+  const generation = alarmCollection.generation;
+  alarmCollection.reading = true;
+  updateAlarmCollectionPanel();
+  try {
+    const data = checkedAlarmCollection(await api(ALARM_COLLECTION_PATH, {
+      headers: ALARM_COLLECTION_HEADERS,
+      cache: "no-store",
+      timeoutMs: 4000,
+    }));
+    if (generation !== alarmCollection.generation) return;
+    alarmCollection.data = data;
+    alarmCollection.error = "";
+  } catch (error) {
+    if (generation !== alarmCollection.generation) return;
+    alarmCollection.data = null;
+    alarmCollection.error = error.message || "读取告警采集状态失败";
+  } finally {
+    alarmCollection.reading = false;
+    updateAlarmCollectionPanel();
+  }
+}
+
+async function setAlarmCollection(enabled, pairDevice = false) {
+  if (alarmCollection.saving || !alarmCollection.data) return;
+  alarmCollection.saving = true;
+  alarmCollection.generation += 1;
+  alarmCollection.error = "";
+  updateAlarmCollectionPanel();
+  try {
+    alarmCollection.data = checkedAlarmCollection(await api(ALARM_COLLECTION_PATH, {
+      method: "PUT",
+      headers: ALARM_COLLECTION_HEADERS,
+      body: JSON.stringify(pairDevice ? { enabled, device_pairing: true } : { enabled }),
+      timeoutMs: 7000,
+    }));
+  } catch (error) {
+    alarmCollection.data = null;
+    alarmCollection.error = error.message || "开关操作未确认，请重新读取状态";
+  } finally {
+    alarmCollection.saving = false;
+    updateAlarmCollectionPanel();
+  }
+}
+
+function alarmCollectionContent() {
+  const { data, error, saving, reading } = alarmCollection;
+  const [message, tone] = data
+    ? ALARM_COLLECTION_LABELS[data.state]
+    : [error ? "状态未确认" : "读取状态中", error ? "warning" : "info"];
+  const time = data?.last_sample_at
+    ? new Date(data.last_sample_at * 1000).toLocaleString("zh-CN", { hour12: false })
+    : "";
+  const legacyMode = data?.mode === "legacy" || data?.mode === "legacy_invalid";
+  const action = data?.enabled ? "关闭告警采集" : "开启告警采集";
+  return `
+    <div class="panel-head">
+      <div>
+        <h2 id="alarm-collection-heading">灯塔告警采集</h2>
+        <span class="pill ${statusClass(tone)}" role="status">${escapeHtml(message)}</span>
+        ${data?.enabled && !["ready", "partial", "starting"].includes(data.state) ? '<span class="muted">开关已开启</span>' : ""}
+      </div>
+      <div class="action-bar">
+        <button type="button" class="btn ${data?.enabled ? "btn-secondary" : "btn-primary"}"
+                data-action="alarm-collection-toggle" ${!data || saving ? "disabled" : ""}>${saving ? "正在应用…" : action}</button>
+        ${legacyMode ? `<button type="button" class="btn btn-ghost" data-action="alarm-collection-pair"
+          ${saving ? "disabled" : ""}>改用设备配对</button>` : ""}
+        ${error ? `<button type="button" class="btn btn-ghost" data-action="alarm-collection-reload"
+          ${reading ? "disabled" : ""}>重新读取</button>` : ""}
+      </div>
+    </div>
+    ${time ? `<p>最近采样 ${escapeHtml(time)} · ${escapeHtml(data.scopes.map(code => code === "110" ? "110站" : code + "楼").join("、"))}</p>` : ""}
+    ${data?.failed_scopes.length ? `<p>采集异常楼栋 ${escapeHtml(data.failed_scopes.map(code => code === "110" ? "110站" : code + "楼").join("、"))}</p>` : ""}
+    ${error ? `<p class="global-message global-message-danger" role="alert">${escapeHtml(shortLine(error, 86))}</p>` : ""}
+  `;
+}
+
+function alarmCollectionPanel() {
+  return `<section id="alarm-collection-panel" class="panel" aria-labelledby="alarm-collection-heading">${alarmCollectionContent()}</section>`;
+}
+
+function updateAlarmCollectionPanel() {
+  const panel = document.getElementById("alarm-collection-panel");
+  if (!panel) return;
+  const html = alarmCollectionContent();
+  if (panel.dataset.rendered === html) return;
+  const focusAction = panel.contains(document.activeElement) ? document.activeElement.dataset.action : null;
+  panel.dataset.rendered = html;
+  panel.innerHTML = html;
+  if (focusAction) {
+    Array.from(panel.querySelectorAll("button")).find(button => button.dataset.action === focusAction && !button.disabled)
+      ?.focus({ preventScroll: true });
+  }
+}
+
 async function refreshAll({ silent = false, forceConfig = false, forceScreenshots = false, forceBuildingDetail = false } = {}) {
+  void loadAlarmCollection();
   if (refreshInFlight) return;
   refreshInFlight = true;
   if (!silent) setMessage("正在刷新内网端状态...");
@@ -788,6 +908,7 @@ function renderLogs() {
 function renderStatus() {
   return `
     ${summaryCards()}
+    ${alarmCollectionPanel()}
     <section class="action-bar">
       <button class="btn btn-primary" data-action="refresh-all">刷新状态</button>
       <button class="btn btn-secondary" data-action="refresh-current-hour">立即下载当前小时常规源文件</button>
@@ -815,6 +936,7 @@ function renderConfig() {
   const inspectionEnabled = config.features?.inspection_data?.enabled === true;
   const paths = common.paths || {};
   return `
+    ${alarmCollectionPanel()}
     <section class="panel">
       <div class="panel-head">
         <div>
@@ -973,6 +1095,22 @@ async function handleAction(event) {
     state.view = target.dataset.view || "status";
     history.replaceState(null, "", state.view === "config" ? "/internal/config" : "/internal/status");
     render();
+    if (state.view === "config") {
+      if (!state.config) await refreshAll({ silent: true });
+      else void loadAlarmCollection();
+    }
+    return;
+  }
+  if (action === "alarm-collection-toggle" || action === "alarm-collection-pair") {
+    if (alarmCollection.data) {
+      const enabled = alarmCollection.data.enabled;
+      const pairing = action === "alarm-collection-pair";
+      await setAlarmCollection(pairing ? enabled : !enabled, pairing);
+    }
+    return;
+  }
+  if (action === "alarm-collection-reload") {
+    await loadAlarmCollection();
     return;
   }
   try {
@@ -1076,4 +1214,8 @@ document.addEventListener("submit", handleSubmit);
 
 render();
 refreshAll({ silent: true });
-setInterval(() => refreshAll({ silent: true }), 5000);
+setInterval(() => {
+  // Settings refresh explicitly so polling cannot replace unsaved form values.
+  if (state.view === "config") void loadAlarmCollection();
+  else void refreshAll({ silent: true });
+}, RUNTIME_STATUS_REFRESH_MS);

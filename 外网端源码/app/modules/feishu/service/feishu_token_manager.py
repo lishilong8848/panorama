@@ -62,6 +62,24 @@ def _is_unexpected_tls_eof(exc: BaseException) -> bool:
     return False
 
 
+def is_feishu_connection_interruption(exc: BaseException) -> bool:
+    """Recognize transport failures, not credential, permission or certificate errors."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (FeishuTokenTimeout, requests.exceptions.Timeout)):
+            return True
+        if isinstance(exc, requests.exceptions.ProxyError):
+            return False
+        if isinstance(exc, (requests.exceptions.SSLError, ssl.SSLError, Urllib3SSLError)):
+            return _is_unexpected_tls_eof(exc)
+        if isinstance(exc, (requests.exceptions.ConnectionError, ConnectionResetError)):
+            return True
+        # The token manager may wrap the original transport error in RuntimeError.
+        exc = exc.__cause__
+    return False
+
+
 @dataclass
 class _TokenEntry:
     token: str = ""

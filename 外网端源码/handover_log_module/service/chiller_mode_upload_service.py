@@ -15,7 +15,7 @@ from app.config.config_compat_cleanup import sanitize_chiller_mode_upload_config
 from app.modules.feishu.service.bitable_client_runtime import FeishuBitableClient
 from app.modules.feishu.service.bitable_target_resolver import BitableTargetResolver
 from app.modules.feishu.service.feishu_auth_resolver import require_feishu_auth_settings
-from app.modules.feishu.service.feishu_token_manager import FeishuTokenConnectTimeout
+from app.modules.feishu.service.feishu_token_manager import is_feishu_connection_interruption
 from handover_log_module.service.chiller_mode_focus_state_service import (
     ChillerModeFocusStateService,
 )
@@ -175,7 +175,7 @@ class ChillerModeUploadService:
         cfg["hvac_bitable_sync"] = self._deep_merge(hvac_default, hvac_sync)
         return cfg
 
-    def _new_target_resolver(self, *, propagate_token_connect_timeout: bool = False) -> BitableTargetResolver:
+    def _new_target_resolver(self, *, propagate_connection_interruption: bool = False) -> BitableTargetResolver:
         global_feishu = require_feishu_auth_settings(self.runtime_config)
         return BitableTargetResolver(
             app_id=str(global_feishu.get("app_id", "") or "").strip(),
@@ -183,18 +183,18 @@ class ChillerModeUploadService:
             timeout=int(global_feishu.get("timeout", 30) or 30),
             request_retry_count=int(global_feishu.get("request_retry_count", 3) or 3),
             request_retry_interval_sec=float(global_feishu.get("request_retry_interval_sec", 2) or 2),
-            propagate_token_connect_timeout=propagate_token_connect_timeout,
+            propagate_connection_interruption=propagate_connection_interruption,
         )
 
     def build_target_descriptor(
         self, cfg: Dict[str, Any] | None = None, *, force_refresh: bool = False,
-        propagate_token_connect_timeout: bool = False,
+        propagate_connection_interruption: bool = False,
     ) -> Dict[str, str]:
         normalized = cfg if isinstance(cfg, dict) else self._normalize_cfg()
         target = normalized.get("target", {}) if isinstance(normalized.get("target", {}), dict) else {}
         return dict(
             self._new_target_resolver(
-                **({"propagate_token_connect_timeout": True} if propagate_token_connect_timeout else {})
+                **({"propagate_connection_interruption": True} if propagate_connection_interruption else {})
             ).resolve_token_pair_preview(
                 configured_app_token=str(target.get("app_token", "") or "").strip(),
                 table_id=str(target.get("table_id", "") or "").strip(),
@@ -671,7 +671,7 @@ class ChillerModeUploadService:
         write_hook = {"before_write": before_write} if before_write is not None else {}
         resolved_target = dict(target_descriptor or self.build_target_descriptor(
             normalized_cfg, force_refresh=True,
-            **({"propagate_token_connect_timeout": True} if before_write is not None else {}),
+            **({"propagate_connection_interruption": True} if before_write is not None else {}),
         ))
         if str(resolved_target.get("target_kind", "")).strip() not in {"base_token_pair", "wiki_token_pair"}:
             message = str(resolved_target.get("message", "") or "").strip() or "制冷模式目标多维表不可用"
@@ -791,7 +791,7 @@ class ChillerModeUploadService:
                 **write_hook,
             )
         except Exception as exc:  # noqa: BLE001
-            if before_write is not None and isinstance(exc, FeishuTokenConnectTimeout):
+            if before_write is not None and is_feishu_connection_interruption(exc):
                 raise
             message = str(exc)
             emit_log(f"[制冷模式参数上传] 目标字段校验失败，未清空目标多维表: {message}")
