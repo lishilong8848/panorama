@@ -31,6 +31,10 @@ MAX_AGE = 15
 _PULL_PREFIX = b"GET /api/internal-bridge/alarm-snapshots\n"
 
 
+class AlarmRelayIdentityChanged(PermissionError):
+    pass
+
+
 class AlarmSnapshots:
     def __init__(self, settings_path: Path | None = None):
         self._lock = threading.Lock()
@@ -310,10 +314,14 @@ class AlarmSnapshots:
                 return self._device.public
             return None
 
-    def signed_response(self, container, stamp: str, nonce: str, signature: str, public: str = "") -> tuple[bytes, str] | None:
+    def signed_response(self, container, stamp: str, nonce: str, signature: str, public: str = "", *,
+                        clock_sync: bool = False) -> tuple[bytes, str] | None:
         now = int(time.time())
-        if (not re.fullmatch(r"[0-9]{10}", stamp) or abs(now - int(stamp)) > MAX_AGE
+        if (not re.fullmatch(r"[0-9]{10}", stamp)
                 or not re.fullmatch(r"[0-9a-f]{32}", nonce) or not re.fullmatch(r"[0-9a-f]{64}", signature)):
+            return None
+        expired = abs(now - int(stamp)) > MAX_AGE
+        if expired and not clock_sync:
             return None
         with self._lock:
             key = self._key
@@ -332,16 +340,28 @@ class AlarmSnapshots:
             self._nonces = {n: expiry for n, expiry in self._nonces.items() if expiry >= now}
             if nonce in self._nonces or len(self._nonces) >= 256:
                 return None
+            if expired:
+                # A signed clock hint contains no alarm data and never enrolls a peer.
+                self._nonces[nonce] = now + MAX_AGE
+                body = json.dumps({"ok": False, "clock_time": now}, separators=(",", ":")).encode("utf-8")
+                return body, hmac.digest(key, f"RESPONSE\n{nonce}\n".encode("ascii") + body, "sha256").hex()
             if public:
                 try:
                     self._device.pin(public,'relay')
+                except PermissionError:
+                    if clock_sync:
+                        raise AlarmRelayIdentityChanged("外网设备绑定已变化") from None
+                    return None
                 except (OSError,ValueError):
                     return None
             self._nonces[nonce] = int(stamp) + MAX_AGE
             sites = self._sites(container)
             snapshots = [snap for scope, (host, snap) in self._latest.items()
                          if sites.get(scope) == host and 0 <= now - snap["sampled_at"] <= MAX_AGE]
-        body = json.dumps({"ok": True, "snapshots": snapshots}, ensure_ascii=False,
+        payload = {"ok": True, "snapshots": snapshots}
+        if clock_sync:
+            payload["server_time"] = now
+        body = json.dumps(payload, ensure_ascii=False,
                           separators=(",", ":"), allow_nan=False).encode("utf-8")
         mac = hmac.digest(key, f"RESPONSE\n{nonce}\n".encode("ascii") + body, "sha256").hex()
         return body, mac

@@ -33,6 +33,7 @@ class AlarmHttpError(ValueError):
                     (403, "当前不接受设备配对"): "collector_unready",
                     (403, "请为告警联动指定唯一的外网端地址"): "relay_ip_missing",
                     (403, "当前客户端 IP 不允许调用内网桥接接口"): "ip_denied",
+                    (403, "外网设备绑定已变化"): "relay_identity_changed",
                     (503, "内网端 HTTP 桥接未启用"): "bridge_off",
                 }.get((response.status, detail), "")
             except (ValueError, AttributeError, TypeError, OSError, http.client.HTTPException):
@@ -56,7 +57,7 @@ def target(url: str, path: str):
 
 
 def alarm_request(url: str, path: str, headers: dict, body: bytes | None = None, *,
-                  sampled_at: int | None = None) -> tuple[bytes, str]:
+                  sampled_at: int | None = None, local_issued_at: int | None = None) -> tuple[bytes, str]:
     parts = target(url, path)
     addresses = socket.getaddrinfo(parts.hostname, parts.port, type=socket.SOCK_STREAM)
     if not addresses or not all(_lan(addr[4][0]) for addr in addresses):
@@ -69,7 +70,8 @@ def alarm_request(url: str, path: str, headers: dict, body: bytes | None = None,
             raise ValueError("告警联动对端无效")
         # 解析地址或建立连接期间，原本有效的一轮也可能过期。
         now = int(time.time())
-        if abs(now - int(headers["X-Alarm-Time"])) > MAX_AGE or (
+        issued_at = int(headers["X-Alarm-Time"]) if local_issued_at is None else local_issued_at
+        if abs(now - issued_at) > MAX_AGE or (
                 sampled_at is not None and not -2 <= now - sampled_at <= MAX_AGE):
             raise ValueError("告警快照已过期")
         conn.request("GET" if body is None else "POST", path, body=body, headers=headers)

@@ -25,6 +25,7 @@ from app.modules.system_screenshot_capture.service.system_screenshot_capture_ser
     cancel_system_screenshot_capture,
 )
 from app.modules.internal_bridge_http.service.internal_bridge_http_runner import InternalBridgeHttpTaskRunner
+from app.modules.internal_bridge_http.service.alarm_snapshots import AlarmRelayIdentityChanged
 from app.modules.shared_bridge.service.report_missing_notice import ReportMissingNoticeOutbox
 
 
@@ -231,10 +232,14 @@ def alarm_peer(request: Request) -> Response:
 def alarm_snapshots(request: Request) -> Response:
     public = request.headers.get('x-alarm-device','')
     container = _alarm_source(request,pairing=bool(public))
-    result = container.alarm_snapshots.signed_response(
-        container, request.headers.get("X-Alarm-Time", ""), request.headers.get("X-Alarm-Nonce", ""),
-        request.headers.get("X-Alarm-Signature", ""), public,
-    )
+    try:
+        result = container.alarm_snapshots.signed_response(
+            container, request.headers.get("X-Alarm-Time", ""), request.headers.get("X-Alarm-Nonce", ""),
+            request.headers.get("X-Alarm-Signature", ""), public,
+            clock_sync=request.headers.get("X-Alarm-Clock") == "1",
+        )
+    except AlarmRelayIdentityChanged:
+        raise HTTPException(status_code=403, detail="外网设备绑定已变化") from None
     if result is None:
         raise HTTPException(status_code=403, detail="告警联动请求无效")
     body, signature = result

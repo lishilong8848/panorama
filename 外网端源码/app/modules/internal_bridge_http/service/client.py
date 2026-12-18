@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Tuple
 
-from app.modules.internal_bridge_http.service.alarm_transport import PULL_PATH, alarm_request
+from app.modules.internal_bridge_http.service.alarm_transport import AlarmHttpError, MAX_AGE, PULL_PATH, alarm_request
 
 
 class InternalBridgeHttpError(RuntimeError):
@@ -51,6 +51,7 @@ class InternalBridgeHttpClient:
         self._source_index_batch_lock = threading.Lock()
         self._source_index_batch_pending: List[Dict[str, Any]] = []
         self._source_index_batch_window_sec = 0.03
+        self.alarm_source_clock_verified = False
 
     @classmethod
     def from_runtime_config(cls, runtime_config: Dict[str, Any]) -> "InternalBridgeHttpClient | None":
@@ -239,20 +240,37 @@ class InternalBridgeHttpClient:
         return ""
 
     def alarm_snapshots(self, key: bytes, public: str = "") -> list[dict]:
-        stamp, nonce = str(int(time.time())), secrets.token_hex(16)
-        message = f"GET {PULL_PATH}\n{stamp}\n{nonce}".encode("ascii")
-        raw, signature = alarm_request(self.base_url + PULL_PATH, PULL_PATH, {
-            **({"X-Alarm-Device":public} if public else {}),
-            "X-Alarm-Time": stamp, "X-Alarm-Nonce": nonce,
-            "X-Alarm-Signature": hmac.digest(key, message, "sha256").hex(),
-        })
-        expected = hmac.digest(key, f"RESPONSE\n{nonce}\n".encode("ascii") + raw, "sha256").hex()
-        if not hmac.compare_digest(signature, expected):
-            raise InternalBridgeHttpError("告警快照验签失败")
-        payload = json.loads(raw)
+        self.alarm_source_clock_verified = False
+        server_time = None
+        for attempt in range(2):
+            issued_at = int(time.time())
+            started = time.monotonic()
+            stamp = str(issued_at if server_time is None else server_time)
+            nonce = secrets.token_hex(16)
+            message = f"GET {PULL_PATH}\n{stamp}\n{nonce}".encode("ascii")
+            raw, signature = alarm_request(self.base_url + PULL_PATH, PULL_PATH, {
+                **({"X-Alarm-Device":public} if public else {}),
+                "X-Alarm-Time": stamp, "X-Alarm-Nonce": nonce, "X-Alarm-Clock": "1",
+                "X-Alarm-Signature": hmac.digest(key, message, "sha256").hex(),
+            }, local_issued_at=issued_at)
+            if time.monotonic() - started > MAX_AGE:
+                raise TimeoutError("告警取数响应超时")
+            expected = hmac.digest(key, f"RESPONSE\n{nonce}\n".encode("ascii") + raw, "sha256").hex()
+            if not hmac.compare_digest(signature, expected):
+                raise InternalBridgeHttpError("告警快照验签失败")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or payload.get("ok") is not False or "clock_time" not in payload:
+                break
+            server_time = payload["clock_time"]
+            if attempt or type(server_time) is not int or not 10**9 <= server_time < 10**10:
+                raise AlarmHttpError(403, "clock_sync_failed")
         if (not isinstance(payload, dict) or payload.get("ok") is not True
                 or not isinstance(payload.get("snapshots"), list) or len(payload["snapshots"]) > 7):
             raise InternalBridgeHttpError("告警快照响应无效")
+        if "server_time" in payload:
+            if type(payload["server_time"]) is not int or not 10**9 <= payload["server_time"] < 10**10:
+                raise InternalBridgeHttpError("告警源端时间响应无效")
+            self.alarm_source_clock_verified = True
         return payload["snapshots"]
 
     def health(self) -> Dict[str, Any]:

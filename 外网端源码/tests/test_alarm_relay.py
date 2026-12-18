@@ -16,7 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.bootstrap.container import AppContainer
-from app.modules.internal_bridge_http.service import alarm_relay, alarm_transport
+from app.modules.internal_bridge_http.service import alarm_relay, alarm_transport, client as bridge_client
 from app.modules.internal_bridge_http.service.alarm_relay import AlarmRelay, INTERVAL, send_snapshot
 from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient, InternalBridgeHttpError
 
@@ -105,6 +105,47 @@ def test_real_http_exact_utf8_bytes_and_nonce(peer):
     peer.corrupt = True
     with pytest.raises(InternalBridgeHttpError):
         client.alarm_snapshots(peer.key)
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_clock_hint_requires_signature_and_only_one_retry(monkeypatch, signed):
+    key = secrets.token_bytes(32)
+    client = InternalBridgeHttpClient(base_url="http://127.0.0.1")
+    source_time = int(time.time()) + 180
+    requests = []
+
+    def request(url, path, headers, **kwargs):
+        requests.append(headers)
+        body = json.dumps({"ok": False, "clock_time": source_time}).encode()
+        signature = mac(key, f"RESPONSE\n{headers['X-Alarm-Nonce']}\n".encode() + body)
+        return body, signature if signed else "0" * 64
+
+    monkeypatch.setattr(bridge_client, "alarm_request", request)
+    with pytest.raises(alarm_transport.AlarmHttpError if signed else InternalBridgeHttpError):
+        client.alarm_snapshots(key)
+    assert len(requests) == (2 if signed else 1)
+    assert not client.alarm_source_clock_verified
+    if signed:
+        assert requests[1]["X-Alarm-Time"] == str(source_time)
+        assert requests[1]["X-Alarm-Nonce"] != requests[0]["X-Alarm-Nonce"]
+
+
+def test_verified_source_clock_uses_delivery_time_without_changing_alarm_rows(peer):
+    container = host(peer.base_url)
+    relay = container.alarm_relay
+    now = int(time.time())
+    pending = {}
+    first = snapshot("A", now + 120)
+    second = snapshot("A", now - 120)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for item in (first, first, second):
+            relay._forward(container, "nantong", peer.url, peer.key, [item], pool, pending,
+                           source_clock_verified=True)
+            pending["A"].result(3)
+    posts = [json.loads(raw) for _, _, raw in peer.posts]
+    assert [item["rows"] for item in posts] == [first["rows"], second["rows"]]
+    assert all(now <= item["sampled_at"] <= int(time.time()) for item in posts)
+    assert first["sampled_at"] == now + 120 and second["sampled_at"] == now - 120
 
 
 @pytest.mark.parametrize("status,receipt", [(200, {"ok": False, "data": {}}), (200, {"ok": 1, "data": {}}),
@@ -398,6 +439,7 @@ def test_role_scheduler_disconnect_and_latest_only_after_reconnect(peer, monkeyp
     (403, "当前不接受设备配对", "collector_unready"),
     (403, "请为告警联动指定唯一的外网端地址", "relay_ip_missing"),
     (403, "当前客户端 IP 不允许调用内网桥接接口", "ip_denied"),
+    (403, "外网设备绑定已变化", "relay_identity_changed"),
     (503, "内网端 HTTP 桥接未启用", "bridge_off"),
     (403, "other peer detail", "denied"),
     (403, [{"msg":"other peer detail"}], "denied"),

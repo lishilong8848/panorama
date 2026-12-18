@@ -32,13 +32,14 @@ def _epoch_seconds(value) -> bool:
     return type(value) in (float, int) and 0 < value < 10**11
 
 
-def _valid(snapshot, source: str, now: int) -> bool:
+def _valid(snapshot, source: str, now: int, *, source_clock_verified: bool = False) -> bool:
     if not isinstance(snapshot, dict) or set(snapshot) != {"version", "source", "scope", "sampled_at", "rows"}:
         return False
     rows, sampled_at = snapshot["rows"], snapshot["sampled_at"]
     if (type(snapshot["version"]) is not int or snapshot["version"] != 1 or snapshot["source"] != source
             or not isinstance(snapshot["scope"], str) or snapshot["scope"] not in _SCOPES
-            or type(sampled_at) is not int or not -2 <= now - sampled_at <= MAX_AGE
+            or type(sampled_at) is not int or not _epoch_seconds(sampled_at)
+            or (not source_clock_verified and not -2 <= now - sampled_at <= MAX_AGE)
             or not isinstance(rows, list) or len(rows) > 10):
         return False
     seen = set()
@@ -168,6 +169,7 @@ class AlarmRelay:
         self._thread = None
         self._paired = None
         self._seen = {}
+        self._seen_source = {}
         self._status = {}
         self._settings_path = settings_path
         self._settings = None
@@ -247,6 +249,7 @@ class AlarmRelay:
                 self._last_verified = None
                 self._paired = None
                 self._seen.clear()
+                self._seen_source.clear()
                 self._status.clear()
                 self._last_checked = None
                 self._pair_state = "not_requested"
@@ -407,6 +410,7 @@ class AlarmRelay:
                         self._internal_state = "waiting"
 
                 snapshots, internal = None, "waiting"
+                source_clock_verified = False
                 if settings.enabled and signing_key is not None:
                     try:
                         client = self._internal_client(container) if self._still_enabled(container,settings.revision) else None
@@ -414,6 +418,7 @@ class AlarmRelay:
                             internal = "bridge_missing"
                         else:
                             snapshots = paired.pull(client) if paired else client.alarm_snapshots(signing_key)
+                            source_clock_verified = getattr(client, "alarm_source_clock_verified", False) is True
                             internal = "ready" if snapshots else "empty"
                     except Exception as exc:
                         internal = _failure(exc)
@@ -426,7 +431,8 @@ class AlarmRelay:
                         issue = "internal_" + internal
                     if snapshots is not None and self._still_enabled(container,settings.revision):
                         self._forward(container,source,settings.ingest_url,signing_key,snapshots,pool,pending,
-                                      revision=settings.revision,verify_receipt=bool(paired))
+                                      revision=settings.revision,verify_receipt=bool(paired),
+                                      source_clock_verified=source_clock_verified)
                     if issue != last_issue:
                         if issue:
                             messages = {
@@ -434,6 +440,8 @@ class AlarmRelay:
                                 "paused":"灯塔已暂停告警接收，暂不拉取或转发快照",
                                 "internal_bridge_missing":"请开启内网 HTTP 桥并配置内网端地址",
                                 "internal_denied":"内网端拒绝取数，请核对设备身份和时钟",
+                                "internal_clock_sync_failed":"内网端签名时间协商失败，下一轮重新取数",
+                                "internal_relay_identity_changed":"内网端绑定的外网设备发生变化，请核对原设备",
                                 "internal_collector_unready":"内网告警采集未就绪或沿用旧连接配置",
                                 "internal_relay_ip_missing":"请在内网端指定唯一可信的外网端 IP",
                                 "internal_ip_denied":"外网端 IP 未获内网 HTTP 桥授权",
@@ -448,7 +456,8 @@ class AlarmRelay:
                         last_issue = issue
                 self._wake.wait(INTERVAL)
 
-    def _forward(self, container, source, url, key, snapshots, pool, pending, *, revision=None, verify_receipt=False):
+    def _forward(self, container, source, url, key, snapshots, pool, pending, *, revision=None, verify_receipt=False,
+                 source_clock_verified=False):
         counts = Counter(s["scope"] for s in snapshots if isinstance(s, dict) and isinstance(s.get("scope"), str))
         for scope in self.local_status().keys() - counts.keys():
             self._record(scope, "snapshot_missing")
@@ -458,11 +467,17 @@ class AlarmRelay:
                 continue
             now = int(time.time())
             stamp = snapshot.get("sampled_at")
-            if not _valid(snapshot, source, now) or counts[scope] != 1:
-                stale = type(stamp) is int and not -2 <= now - stamp <= MAX_AGE
+            if not _valid(snapshot, source, now, source_clock_verified=source_clock_verified) or counts[scope] != 1:
+                stale = not source_clock_verified and type(stamp) is int and not -2 <= now - stamp <= MAX_AGE
                 self._record(scope, "stale_snapshot" if stale else "invalid_snapshot")
                 continue
-            if stamp <= self._seen.get(scope, 0):
+            if source_clock_verified:
+                # The collector checks freshness using its own clock. Only the delivery envelope uses relay time.
+                if self._seen_source.get(scope) == snapshot:
+                    continue
+                self._seen_source[scope] = snapshot
+                snapshot = dict(snapshot, sampled_at=now)
+            elif stamp <= self._seen.get(scope, 0):
                 if stamp < self._seen[scope]:
                     self._record(scope, "out_of_order")
                 continue

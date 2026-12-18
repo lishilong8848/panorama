@@ -12,6 +12,8 @@ const sources = {
   off: "外网端转发已关闭", waiting: "等待灯塔允许取数", bridge_missing: "请开启内网 HTTP 桥并配置内网端地址",
   ready: "已读取告警快照", empty: "内网连接正常，暂无快照", timeout: "内网端响应超时，将自动重试",
   denied: "内网端拒绝取数，请核对设备身份和时钟",
+  clock_sync_failed: "内网端签名时间协商失败，下一轮自动重新取数",
+  relay_identity_changed: "内网端绑定的外网设备已变化，请核对原配对后重新绑定",
   collector_unready: "内网端暂不接受配对，请检查告警采集开关和连接模式",
   relay_ip_missing: "请在内网端为告警联动指定唯一可信的外网端 IP",
   ip_denied: "外网端 IP 未获内网 HTTP 桥授权，请核对允许的客户端 IP",

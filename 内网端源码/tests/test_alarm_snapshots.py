@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -388,7 +389,37 @@ def test_managed_device_pin_requires_allowed_address_and_valid_proof(tmp_path, m
         assert client.get(PATH,headers=auth(sender)).status_code == 200
         service._device = Device("internal",tmp_path)
         assert client.get(PATH,headers=auth(other)).status_code == 403
+        rejected = client.get(PATH, headers={**auth(other), "X-Alarm-Clock": "1"})
+        assert rejected.status_code == 403 and rejected.json()["detail"] == "外网设备绑定已变化"
         assert client.get(PATH,headers=auth(Device("relay",tmp_path))).status_code == 200
+
+
+def test_signed_clock_hint_never_returns_data_or_enrolls_peer(tmp_path):
+    from app.modules.internal_bridge_http.service.alarm_device import Device
+
+    container = host()
+    service = container.alarm_snapshots
+    service._device = Device("internal", tmp_path)
+    sender = Device("relay", tmp_path)
+    key = sender.derive(service._device.public, "pull", client=True)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.container = container
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
+        expired = {**headers(key, -120), "X-Alarm-Device": sender.public, "X-Alarm-Clock": "1"}
+        assert client.get(PATH, headers={**expired, "X-Alarm-Signature": "0" * 64}).status_code == 403
+        response = client.get(PATH, headers=expired)
+        assert response.status_code == 200
+        assert set(response.json()) == {"ok", "clock_time"} and response.json()["ok"] is False
+        message = f"RESPONSE\n{expired['X-Alarm-Nonce']}\n".encode() + response.content
+        assert response.headers["X-Alarm-Signature"] == hmac.digest(key, message, "sha256").hex()
+        assert not (service._device.directory / "relay.pin").exists()
+        assert client.get(PATH, headers=expired).status_code == 403
+        fresh = {**headers(key), "X-Alarm-Device": sender.public, "X-Alarm-Clock": "1"}
+        result = client.get(PATH, headers=fresh)
+        assert result.status_code == 200 and result.json()["ok"] is True
+        assert "server_time" in result.json()
+        assert client.get(PATH, headers=fresh).status_code == 403
 
 
 def test_private_route_signed_expiring_and_read_only():
@@ -783,7 +814,8 @@ def test_invalid_configuration_and_legacy_mode_can_be_recovered_from_console(tmp
         service.stop()
 
 
-def test_two_source_trees_over_loopback(db):
+@pytest.mark.parametrize("offset", [0, -120, 120])
+def test_two_source_trees_over_loopback(db, monkeypatch, offset):
     # 两端都有顶层 app 包，外网客户端使用独立的 Python 进程。
     external = Path(__file__).resolve().parents[2] / "外网端源码"
     if not external.is_dir():
@@ -799,6 +831,7 @@ def test_two_source_trees_over_loopback(db):
     container.alarm_snapshots._key = key
     repo = Mock()
     repo.latest.return_value = rows
+    monkeypatch.setattr(collector, "time", SimpleNamespace(time=lambda: time.time() + offset))
     container.alarm_snapshots._sample(container, repo, "nantong", "A", "a.invalid")
     app = FastAPI()
     app.state.container = container
@@ -826,18 +859,33 @@ def test_two_source_trees_over_loopback(db):
                 time.sleep(0.01)
             assert server.started
             subprocess.run([sys.executable, "-B", "-c", """
-import sys
+import sys, time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient
-from app.modules.internal_bridge_http.service.alarm_relay import send_snapshot
+from app.modules.internal_bridge_http.service.alarm_relay import AlarmRelay
 url, key = sys.argv[1], sys.stdin.buffer.read()
-snapshot, = InternalBridgeHttpClient(base_url=url).alarm_snapshots(key)
-assert send_snapshot(url + "/api/alarm-auto/ingest", key, snapshot)
+client = InternalBridgeHttpClient(base_url=url)
+snapshots = client.alarm_snapshots(key)
+assert client.alarm_source_clock_verified and len(snapshots) == 1
+relay = AlarmRelay()
+container = SimpleNamespace(runtime_services_armed=True, runtime_config={
+    'deployment': {'role_mode': 'external'}, 'internal_bridge_http': {'enabled': True}})
+pending = {}
+with ThreadPoolExecutor(max_workers=1) as pool:
+    relay._forward(container, 'nantong', url + '/api/alarm-auto/ingest', key, snapshots, pool, pending,
+                   source_clock_verified=client.alarm_source_clock_verified)
+    pending['A'].result(4)
+    relay._forward(container, 'nantong', url + '/api/alarm-auto/ingest', key, snapshots, pool, pending,
+                   source_clock_verified=client.alarm_source_clock_verified)
+assert relay.local_status()['A']['last_success_at']
 """, url], input=key, cwd=external, timeout=10, check=True)
         finally:
             server.should_exit = True
             thread.join(4)
     assert not thread.is_alive()
     assert len(received) == 1 and received[0]["rows"] == rows
+    assert abs(received[0]["sampled_at"] - int(time.time())) < 10
     assert [r["id"] for r in rows] == ["1", "2"]
     assert [r["is_recover"] for r in rows] == [1, 0]
     assert received[0]["rows"][0]["recover_time"] == NOW - 0.25
