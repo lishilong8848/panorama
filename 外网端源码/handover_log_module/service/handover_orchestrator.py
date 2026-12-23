@@ -687,6 +687,8 @@ class HandoverOrchestrator:
             )
         except Exception as exc:  # noqa: BLE001
             emit_log(f"[交接班][告警JSON] building={building} 读取失败，按兜底填充: {exc}")
+            # Zero is a confirmed count, not a substitute for a failed source query.
+            total_text = unrecovered_text = "/"
             if accept_desc_text == "/":
                 accept_desc_text = "告警数据未就绪，请核对"
             alarm_summary_payload = self._build_alarm_summary_payload(
@@ -1043,11 +1045,13 @@ class HandoverOrchestrator:
                 unrecovered_text=unrecovered_text,
                 accept_desc_text=accept_desc_text,
                 alarm_summary=alarm_summary,
-                coverage_ok=True,
-                fallback_used=False,
+                coverage_ok=bool(getattr(alarm_summary, "coverage_ok", True)),
+                fallback_used=bool(getattr(alarm_summary, "fallback_used", False)),
             )
         except Exception as exc:  # noqa: BLE001
             emit_log(f"[交接班][告警JSON] building={building} 读取失败，按兜底填充: {exc}")
+            if accept_desc_text == "/":
+                accept_desc_text = "告警数据未就绪，请核对"
             return self._build_alarm_summary_payload(
                 source="alarm_json",
                 building=building,

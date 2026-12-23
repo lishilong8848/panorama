@@ -889,6 +889,9 @@ class HandoverCapacityReportService:
 
     def _normalize_alarm_summary(self, payload: Dict[str, Any] | None) -> Dict[str, Any]:
         data = payload if isinstance(payload, dict) else {}
+        if data.get("fallback_used") is True:
+            return {"total_count": "/", "unrecovered_count": "/",
+                    "accept_description": _text(data.get("accept_description")) or "告警数据未就绪，请核对"}
         return {
             "total_count": int(data.get("total_count", 0) or 0),
             "unrecovered_count": int(data.get("unrecovered_count", 0) or 0),

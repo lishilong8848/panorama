@@ -62,7 +62,7 @@ def login_response():
 def event_response(number):
     return FakeResponse({"error_code": "00", "data": {
         "page": {"total_page": 2},
-        "event_list": [{"event_level": number, "content": f"事件{number}", "event_source": "机房/设备"}],
+        "event_list": [{"event_level": number, "content": f"事件{number}", "event_source": "机房/设备", "event_time": int(NOW.timestamp())}],
     }})
 
 
@@ -158,6 +158,36 @@ def test_failure_preserves_existing_output_and_cleans_up(monkeypatch, tmp_path, 
     assert "fake-password" not in str(exc.value)
     assert output.read_text(encoding="utf-8") == "previous"
     assert http.closed and not list(tmp_path.glob(".*.stage*"))
+
+
+@pytest.mark.parametrize("second", [event_response(1), FakeResponse({"error_code": "00", "data": {"page": {"total_page": 2}, "event_list": []}})])
+def test_handover_rejects_incomplete_pagination(monkeypatch, tmp_path, second):
+    http = FakeHttp([login_response(), event_response(1), second])
+    install_fake(monkeypatch, http)
+    output = tmp_path / "alarm.json"
+    output.write_text("previous", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="重复页|分页未完整"):
+        asyncio.run(adapter.export_alarm_event_json(SITE, output_path=output, **{**OPTIONS, "bucket_kind": "handover_window"}))
+    assert output.read_text(encoding="utf-8") == "previous"
+
+
+def test_handover_retries_only_failed_read_page(monkeypatch, tmp_path):
+    http = FakeHttp([login_response(), event_response(1), FakeResponse({}, status=503), event_response(2), count_response()])
+    install_fake(monkeypatch, http)
+    result = asyncio.run(adapter.export_alarm_event_json(SITE, output_path=tmp_path / "alarm.json",
+        **{**OPTIONS, "bucket_kind": "handover_window"}))
+    assert result["row_count"] == 2
+    pages = [call[2]["json"]["page"]["number"] for call in http.calls[1:4]]
+    assert pages == [1, 2, 2]
+
+
+def test_handover_empty_first_page_is_valid_zero(monkeypatch, tmp_path):
+    http = FakeHttp([login_response(), FakeResponse({"error_code": "00", "data": {
+        "page": {"total_page": 1}, "event_list": []}}), count_response()])
+    install_fake(monkeypatch, http)
+    result = asyncio.run(adapter.export_alarm_event_json(SITE, output_path=tmp_path / "alarm.json",
+        **{**OPTIONS, "bucket_kind": "handover_window"}))
+    assert result["row_count"] == 0
 
 
 def test_publish_failure_does_not_log_completion(monkeypatch, tmp_path):

@@ -44,8 +44,9 @@ class _AsyncResponse:
 
 
 class _AsyncRequestContext:
-    def __init__(self, session: BmsReportApiSession) -> None:
+    def __init__(self, session: BmsReportApiSession, *, retry_reads: bool = False) -> None:
         self._session = session
+        self._retry_reads = retry_reads
 
     async def post(
         self,
@@ -59,10 +60,20 @@ class _AsyncRequestContext:
         base = urlsplit(self._session.base_url)
         if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc) or parsed.query or parsed.fragment:
             raise ReportApiError("动环接口地址无效")
-        response = await _run_blocking(
-            self._session.request, "POST", parsed.path, headers=headers, json=data
-        )
-        return _AsyncResponse(response)
+        for attempt in range(3 if self._retry_reads else 1):
+            try:
+                response = await _run_blocking(
+                    self._session.request, "POST", parsed.path, headers=headers, json=data
+                )
+                return _AsyncResponse(response)
+            except ReportApiError as exc:
+                message = str(exc)
+                transient = any(token in message for token in (
+                    "Timeout", "ConnectionError", "SSLError", "ProxyError", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+                ))
+                if not self._retry_reads or not transient or attempt >= 2:
+                    raise
+                await asyncio.sleep(attempt + 1)
 
 
 async def export_alarm_event_json(
@@ -97,7 +108,7 @@ async def export_alarm_event_json(
                 emit_log(message)
 
         result = await stream_alarm_event_json_document(
-            _AsyncRequestContext(session),
+            _AsyncRequestContext(session, retry_reads=bucket_kind == "handover_window"),
             base_url=session.base_url,
             output_path=stage_path,
             source_family=source_family,

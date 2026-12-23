@@ -468,6 +468,8 @@ async def stream_alarm_event_json_document(
     pages_fetched = 0
     first_row = True
     count_summary: Dict[str, Any] = {}
+    exact_window = bucket_kind == "handover_window"
+    expected_pages = 0
     with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write("{\n")
         handle.write(f'  "schema_version": {ALARM_EVENT_JSON_SCHEMA_VERSION},\n')
@@ -503,9 +505,6 @@ async def stream_alarm_event_json_document(
                         f"error={_summarize_alarm_api_error(exc)}"
                     )
                 raise
-            if not event_list:
-                break
-
             total_pages = 0
             if isinstance(page_info, dict):
                 for key in ("total_page", "total_pages", "page_count", "pages", "total"):
@@ -515,7 +514,13 @@ async def stream_alarm_event_json_document(
                         parsed = 0
                     if parsed > 0:
                         total_pages = parsed
+                        if exact_window and key != "total":
+                            expected_pages = max(expected_pages, total_pages)
                         break
+            if not event_list:
+                if exact_window and expected_pages > 1 and page_number <= expected_pages:
+                    raise RuntimeError(f"交接班告警分页未完整返回: page={page_number}/{expected_pages}")
+                break
 
             page_signature = json.dumps(
                 {"count": len(event_list), "first": event_list[0], "last": event_list[-1]},
@@ -524,10 +529,16 @@ async def stream_alarm_event_json_document(
                 default=str,
             )
             if page_signature in seen_page_signatures:
+                if exact_window:
+                    raise RuntimeError(f"交接班告警 API 返回重复页: page={page_number}")
                 break
             seen_page_signatures.add(page_signature)
 
+            if exact_window and any(not isinstance(item, dict) for item in event_list):
+                raise RuntimeError(f"交接班告警 API 返回无效记录: page={page_number}")
             page_rows = [_normalize_alarm_event_row(item) for item in event_list if isinstance(item, dict)]
+            if exact_window and any(not row.get("event_time") for row in page_rows):
+                raise RuntimeError(f"交接班告警 API 缺少发生时间: page={page_number}")
             for row in page_rows:
                 if not first_row:
                     handle.write(",\n")
@@ -538,7 +549,7 @@ async def stream_alarm_event_json_document(
             pages_fetched = page_number
             handle.flush()
 
-            if total_pages > 0 and page_number < total_pages:
+            if max(expected_pages, total_pages) > page_number:
                 page_number += 1
                 continue
             if len(event_list) >= ALARM_EVENT_EVENT_PAGE_SIZE:

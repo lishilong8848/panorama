@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 from handover_log_module.repository.alarm_json_repository import AlarmJsonRepository
 from handover_log_module.service.handover_orchestrator import HandoverOrchestrator
+from handover_log_module.service.handover_capacity_report_service import HandoverCapacityReportService
+from app.shared.utils.artifact_naming import build_source_artifact_path
 
 
 def _write_alarm_json(
@@ -19,6 +21,7 @@ def _write_alarm_json(
     query_end: str,
     rows: list[dict] | None = None,
     bucket_kind: str = "handover_window",
+    bucket_key: str = "test",
 ) -> None:
     payload_rows = rows or []
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -29,7 +32,7 @@ def _write_alarm_json(
                 "source_family": "alarm_event_family",
                 "building": building,
                 "bucket_kind": bucket_kind,
-                "bucket_key": "test",
+                "bucket_key": bucket_key,
                 "generated_at": query_end,
                 "query_start": query_start,
                 "query_end": query_end,
@@ -44,6 +47,71 @@ def _write_alarm_json(
 
 
 class AlarmJsonRepositoryTests(unittest.TestCase):
+    def test_canonical_file_is_used_without_http_index(self) -> None:
+        day = "2026-05-30"
+        start, end = f"{day} 09:00:00", f"{day} 18:00:00"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = AlarmJsonRepository({"_shared_bridge": {"root_dir": str(root)}})
+            repo._http_alarm_window_entries = Mock(side_effect=AssertionError("index not needed"))
+            repo._request_alarm_refresh_for_window = Mock(side_effect=AssertionError("already covered"))
+            path = root / build_source_artifact_path(source_family="alarm_event_family", building="C楼",
+                suffix=".json", bucket_kind="handover_window", bucket_key=day, duty_date=day, duty_shift="day").relative_path
+            for rows in ([], [{"event_time": f"{day} 12:00:00", "is_recover": "0"}]):
+                _write_alarm_json(path, building="C楼", query_start=start, query_end=end, rows=rows, bucket_key=day)
+                result = repo.query_alarm_summary(building="C楼", start_time=start, end_time=end, emit_log=lambda _: None)
+                self.assertTrue(result.coverage_ok)
+                self.assertEqual(result.total_count, len(rows))
+                self.assertEqual(result.unrecovered_count, len(rows))
+
+    def test_corrupt_file_is_replaced_even_when_refresh_acknowledgement_is_lost(self) -> None:
+        day = "2026-05-30"
+        start, end = f"{day} 09:00:00", f"{day} 18:00:00"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = AlarmJsonRepository({"_shared_bridge": {"root_dir": str(root)}})
+            path = root / build_source_artifact_path(source_family="alarm_event_family", building="C楼",
+                suffix=".json", bucket_kind="handover_window", bucket_key=day, duty_date=day, duty_shift="day").relative_path
+            path.parent.mkdir(parents=True)
+            path.write_text("{broken", encoding="utf-8")
+            repo._http_alarm_window_entries = Mock(return_value=[{"building": "C楼", "bucket_kind": "handover_window", "file_path": str(path)}])
+
+            def refresh(**kwargs):
+                _write_alarm_json(path, building="C楼", query_start=start, query_end=end, bucket_key=day,
+                                  rows=[{"event_time": f"{day} 10:00:00", "is_recover": "1"}])
+                return False
+
+            repo._request_alarm_refresh_for_window = Mock(side_effect=refresh)
+            result = repo.query_alarm_summary(building="C楼", start_time=start, end_time=end, emit_log=lambda _: None)
+            self.assertTrue(result.coverage_ok)
+            self.assertEqual((result.total_count, result.unrecovered_count), (1, 0))
+            repo._request_alarm_refresh_for_window.assert_called_once()
+
+    def test_status_timeout_does_not_abandon_an_inflight_refresh(self) -> None:
+        repo = AlarmJsonRepository({})
+        client = Mock()
+        client.create_alarm_event_window_query_task.return_value = {"task_id": "task-1", "status": "running"}
+        client.get_task.side_effect = [TimeoutError("temporary"), {"status": "success"}]
+        repo._http_client = Mock(return_value=client)
+        with patch("handover_log_module.repository.alarm_json_repository.time.sleep"):
+            self.assertTrue(repo._request_alarm_refresh_for_window(buildings=["C楼"],
+                start_dt=datetime(2026, 5, 30, 9), end_dt=datetime(2026, 5, 30, 18), duty_date="2026-05-30",
+                duty_shift="day", emit_log=lambda _: None))
+        self.assertEqual(client.get_task.call_count, 2)
+        client.create_alarm_event_window_query_task.assert_called_once()
+
+    def test_failed_alarm_query_does_not_print_a_confirmed_zero(self) -> None:
+        service = HandoverOrchestrator({})
+        service._alarm_json_repo.query_alarm_summary = Mock(side_effect=RuntimeError("source missing"))
+        fixed, _, summary = service._build_fixed_values_with_alarm(building="C楼", duty_date="2026-05-30", duty_shift="day",
+            start_time="2026-05-30 09:00:00", end_time="2026-05-30 18:00:00", emit_log=lambda _: None, include_roster=False)
+        self.assertEqual((fixed["B15"], fixed["D15"]), ("/", "/"))
+        self.assertIn("告警数据未就绪", fixed["F15"])
+        self.assertTrue(summary["fallback_used"])
+        self.assertFalse(summary["coverage_ok"])
+        capacity = HandoverCapacityReportService._normalize_alarm_summary(None, summary)
+        self.assertEqual((capacity["total_count"], capacity["unrecovered_count"]), ("/", "/"))
+
     def test_query_uses_handover_window_snapshot_for_night_shift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -209,7 +277,9 @@ class AlarmJsonRepositoryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "未找到覆盖"):
             repo.query_alarm_summary(building="A楼", start_time="2026-05-30 18:00:00", end_time="2026-05-31 09:00:00",
                                      emit_log=lambda _: None, selection_snapshot=snapshot)
-        repo.build_window_selection_snapshot.assert_called_once_with(buildings=["A楼"], duty_date="2026-05-30", duty_shift="night")
+        self.assertEqual(repo.build_window_selection_snapshot.call_count, 2)
+        for call in repo.build_window_selection_snapshot.call_args_list:
+            self.assertEqual(call.kwargs, {"buildings": ["A楼"], "duty_date": "2026-05-30", "duty_shift": "night"})
 
 
 if __name__ == "__main__":

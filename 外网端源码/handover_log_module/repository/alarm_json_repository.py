@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List
 
 from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient
 from app.modules.shared_bridge.service.alarm_event_page_export_service import load_alarm_event_json
+from app.shared.utils.artifact_naming import build_source_artifact_path
 from handover_log_module.repository.alarm_summary import AlarmSummary
 
 
@@ -86,7 +87,7 @@ class AlarmJsonRepository:
         ).strip()
         relative_path = self._relative_alarm_path(raw_path)
         if relative_path:
-            return str(self._shared_root() / relative_path.replace("/", "\\"))
+            return str(self._shared_root().joinpath(*relative_path.split("/")))
         return str(entry.get("file_path", "") or entry.get("source_file", "") or "").strip()
 
     @staticmethod
@@ -400,6 +401,30 @@ class AlarmJsonRepository:
             "transport": "http",
         }
 
+    def _canonical_window_entry(self, building: str, duty_date: str, duty_shift: str) -> Dict[str, Any] | None:
+        # The final JSON is published atomically; its exact path is independent of the HTTP index.
+        try:
+            if date.fromisoformat(duty_date).isoformat() != duty_date or duty_shift not in {"day", "night"}:
+                return None
+            info = build_source_artifact_path(
+                source_family=FAMILY_ALARM_EVENT, building=building, suffix=".json",
+                bucket_kind="handover_window", bucket_key=duty_date, duty_date=duty_date, duty_shift=duty_shift,
+            )
+            path = self._shared_root() / info.relative_path
+            payload = load_alarm_event_json(path)
+            if (payload.get("building") != building or payload.get("bucket_kind") != "handover_window"
+                    or payload.get("bucket_key") != duty_date):
+                return None
+            return {
+                "building": building, "bucket_kind": "handover_window", "bucket_key": duty_date,
+                "duty_date": duty_date, "duty_shift": duty_shift, "status": "ready",
+                "file_path": str(path), "relative_path": info.relative_path.as_posix(),
+                "downloaded_at": str(payload.get("generated_at", "") or ""),
+                "source_kind": "handover_window", "selection_scope": "handover_window",
+            }
+        except (OSError, ValueError, RuntimeError):
+            return None
+
     def build_window_selection_snapshot(
         self,
         *,
@@ -410,15 +435,22 @@ class AlarmJsonRepository:
         target_buildings = self._target_buildings(buildings)
         duty_date_text = str(duty_date or "").strip()
         duty_shift_text = str(duty_shift or "").strip().lower()
+        direct = {name: self._canonical_window_entry(name, duty_date_text, duty_shift_text) for name in target_buildings}
+        missing = [name for name in target_buildings if direct[name] is None]
         rows = self._http_alarm_window_entries(
-            buildings=target_buildings,
+            buildings=missing,
             duty_date=duty_date_text,
             duty_shift=duty_shift_text,
-        )
+        ) if missing else []
         grouped: Dict[str, List[Dict[str, Any]]] = {name: [] for name in target_buildings}
         for row in rows:
             row_building = str(row.get("building", "") or "").strip()
             if row_building not in grouped:
+                continue
+            if str(row.get("status", "ready") or "").strip().lower() != "ready":
+                continue
+            if (str(row.get("duty_date", duty_date_text) or duty_date_text) != duty_date_text
+                    or str(row.get("duty_shift", duty_shift_text) or duty_shift_text).lower() != duty_shift_text):
                 continue
             bucket_kind = str(row.get("bucket_kind", "") or "").strip().lower()
             if bucket_kind != "handover_window":
@@ -444,7 +476,7 @@ class AlarmJsonRepository:
                 ),
                 reverse=True,
             )
-            selected = candidates[0] if candidates else None
+            selected = direct[name] or (candidates[0] if candidates else None)
             if not isinstance(selected, dict):
                 missing_buildings.append(name)
                 building_rows.append(
@@ -563,6 +595,7 @@ class AlarmJsonRepository:
         )
         deadline = time.monotonic() + 600.0
         last_status = str(task.get("status", "") or "").strip().lower()
+        consecutive_errors = 0
         while time.monotonic() < deadline:
             if last_status in {"success", "partial_failed", "failed", "cancelled"}:
                 break
@@ -571,7 +604,11 @@ class AlarmJsonRepository:
                 current = client.get_task(task_id)
             except Exception as exc:  # noqa: BLE001
                 emit_log(f"[交接班][告警JSON] task_id={task_id} 查询内网窗口补采状态失败: {exc}")
-                return False
+                consecutive_errors += 1
+                if consecutive_errors >= 3:
+                    break
+                continue
+            consecutive_errors = 0
             if isinstance(current, dict):
                 last_status = str(current.get("status", "") or "").strip().lower()
         if last_status in {"success", "partial_failed"}:
@@ -588,7 +625,7 @@ class AlarmJsonRepository:
         cache: Dict[str, Dict[str, Any]],
     ) -> tuple[Path, Dict[str, Any], str, str]:
         file_path = Path(str(selected.get("file_path", "") or "").strip())
-        if not str(file_path).strip() or not file_path.exists():
+        if not file_path.is_file():
             raise RuntimeError("选中的告警 JSON 文件不存在")
 
         cache_key = str(file_path.resolve())
@@ -602,6 +639,13 @@ class AlarmJsonRepository:
             raise RuntimeError(f"告警 JSON building 不匹配: payload={payload_building}, building={building_text}")
         selection_scope = str(selected.get("selection_scope", "") or "").strip()
         source_kind = str(selected.get("source_kind", "") or selected.get("bucket_kind", "") or "").strip().lower()
+        if source_kind == "handover_window" and payload.get("bucket_kind") != "handover_window":
+            raise RuntimeError("交接班告警 JSON 类型不匹配")
+        if source_kind == "handover_window" and any(
+            not isinstance(row, dict) or _parse_datetime_text(_pick_row_value(row, EVENT_TIME_KEYS)) is None
+            for row in payload["rows"]
+        ):
+            raise RuntimeError("交接班告警 JSON 存在无法识别发生时间的记录")
         return file_path, payload, selection_scope, source_kind
 
     def ensure_window_coverage(
@@ -659,7 +703,7 @@ class AlarmJsonRepository:
                 "[交接班][告警JSON] 当前交接班告警窗口 JSON 未覆盖班次窗口，准备内网补采: "
                 f"buildings={','.join(missing_or_stale)}, window={start_time}~{self._format_window_time(cutoff_dt)}"
             )
-            refreshed = self._request_alarm_refresh_for_window(
+            self._request_alarm_refresh_for_window(
                 buildings=missing_or_stale,
                 start_dt=start_dt,
                 end_dt=cutoff_dt,
@@ -667,9 +711,8 @@ class AlarmJsonRepository:
                 duty_shift=duty_shift_text,
                 emit_log=emit_log,
             )
-            if refreshed:
-                # A refreshed window can replace the JSON at the same path.
-                cache.clear()
+            # The file may have been published even when the bridge acknowledgement timed out.
+            cache.clear()
             snapshot = self.build_window_selection_snapshot(
                 buildings=target_buildings,
                 duty_date=duty_date_text,
@@ -803,80 +846,43 @@ class AlarmJsonRepository:
             snapshot = {}
         if cutoff_dt <= start_dt:
             raise RuntimeError("班次尚未开始，没有可统计的告警时段")
-        selected_by_building = snapshot.get("selected_by_building", {}) if isinstance(snapshot, dict) else {}
-        selected = selected_by_building.get(building_text) if isinstance(selected_by_building, dict) else None
-        if not isinstance(selected, dict) and not refresh_attempted:
-            refresh_attempted = True
-            refreshed = self._request_alarm_refresh_for_window(
-                buildings=[building_text],
-                start_dt=start_dt,
-                end_dt=cutoff_dt,
-                duty_date=duty_date_text,
-                duty_shift=duty_shift_text,
-                emit_log=emit_log,
-            )
-            if refreshed:
-                snapshot = self.build_window_selection_snapshot(
-                    buildings=[building_text],
-                    duty_date=duty_date_text,
-                    duty_shift=duty_shift_text,
-                )
-                selected_by_building = snapshot.get("selected_by_building", {}) if isinstance(snapshot, dict) else {}
-                selected = selected_by_building.get(building_text) if isinstance(selected_by_building, dict) else None
-        if not isinstance(selected, dict):
-            raise RuntimeError("未找到覆盖当前班次的告警 JSON")
-
         cache = document_cache if isinstance(document_cache, dict) else {}
-        file_path, payload, selection_scope, source_kind = self._load_selected_payload(
-            selected=selected,
-            building_text=building_text,
-            cache=cache,
-        )
-        coverage = self._coverage_result(
-            payload,
-            start_dt=start_dt,
-            end_dt=cutoff_dt,
-            source_kind=source_kind,
-            selection_scope=selection_scope,
-        )
-        if not coverage["ok"] and not refresh_attempted:
-            refreshed = self._request_alarm_refresh_for_window(
-                buildings=[building_text],
-                start_dt=start_dt,
-                end_dt=cutoff_dt,
-                duty_date=duty_date_text,
-                duty_shift=duty_shift_text,
-                emit_log=emit_log,
-            )
-            if refreshed:
+        def selected_entry(selection):
+            entries = selection.get("selected_by_building", {}) if isinstance(selection, dict) else {}
+            return entries.get(building_text) if isinstance(entries, dict) else None
+
+        def read_covered(entry):
+            if not isinstance(entry, dict):
+                raise RuntimeError("未找到覆盖当前班次的告警 JSON")
+            path, document, scope, kind = self._load_selected_payload(selected=entry, building_text=building_text, cache=cache)
+            result = self._coverage_result(document, start_dt=start_dt, end_dt=cutoff_dt, source_kind=kind, selection_scope=scope)
+            if not result["ok"]:
+                raise RuntimeError(
+                    f"告警 JSON coverage 不足: window={start_time}~{self._format_window_time(cutoff_dt)}, "
+                    f"query={document.get('query_start', '')}~{document.get('query_end', '')}"
+                )
+            return path, document, scope, kind, result
+
+        selected = selected_entry(snapshot)
+        try:
+            file_path, payload, selection_scope, source_kind, coverage = read_covered(selected)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not refresh_attempted:
+                emit_log(f"[交接班][告警JSON] building={building_text} 源文件待补采: {exc}")
+                self._request_alarm_refresh_for_window(
+                    buildings=[building_text], start_dt=start_dt, end_dt=cutoff_dt,
+                    duty_date=duty_date_text, duty_shift=duty_shift_text, emit_log=emit_log,
+                )
                 cache.clear()
                 snapshot = self.build_window_selection_snapshot(
-                    buildings=[building_text],
-                    duty_date=duty_date_text,
-                    duty_shift=duty_shift_text,
+                    buildings=[building_text], duty_date=duty_date_text, duty_shift=duty_shift_text,
                 )
-                selected_by_building = snapshot.get("selected_by_building", {}) if isinstance(snapshot, dict) else {}
-                refreshed_selected = selected_by_building.get(building_text) if isinstance(selected_by_building, dict) else None
-                if isinstance(refreshed_selected, dict):
-                    selected = refreshed_selected
-                    file_path, payload, selection_scope, source_kind = self._load_selected_payload(
-                        selected=selected,
-                        building_text=building_text,
-                        cache=cache,
-                    )
-                    coverage = self._coverage_result(
-                        payload,
-                        start_dt=start_dt,
-                        end_dt=cutoff_dt,
-                        source_kind=source_kind,
-                        selection_scope=selection_scope,
-                    )
-        if not coverage["ok"]:
-            raise RuntimeError(
-                "告警 JSON coverage 不足: "
-                f"window={start_time}~{end_time}, "
-                f"query={payload.get('query_start', '')}~{payload.get('query_end', '')}"
-            )
+                selected = selected_entry(snapshot)
+            else:
+                # Batch collection may have finished after its status or index request failed.
+                cache.clear()
+                selected = self._canonical_window_entry(building_text, duty_date_text, duty_shift_text) or selected
+            file_path, payload, selection_scope, source_kind, coverage = read_covered(selected)
         available_end_dt = _parse_datetime_text(coverage.get("available_end"))
         effective_end_dt = (
             min(cutoff_dt, available_end_dt)

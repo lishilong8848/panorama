@@ -5676,26 +5676,30 @@ class SharedBridgeRuntimeService:
             )
             filled_entries: List[Dict[str, Any]] = []
             failed_entries: List[Dict[str, Any]] = []
-            for building in target_buildings:
+            def fill_building(building: str) -> Dict[str, Any]:
                 self._raise_if_task_cancelled(task_id)
-                try:
-                    filled = self._source_cache_service.fill_alarm_event_handover_window(
-                        building=building,
-                        duty_date=duty_date,
-                        duty_shift=duty_shift,
-                        query_start=query_start,
-                        query_end=query_end,
-                        emit_log=emit_log,
-                    )
-                    self._raise_if_task_cancelled(task_id)
-                    if isinstance(filled, dict):
-                        filled_entries.append(dict(filled))
-                except SharedBridgeTaskCancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    error_text = str(exc)
-                    failed_entries.append({"building": building, "error": error_text})
-                    emit_log(f"[共享桥接][交接班告警][内网] 补采失败 building={building}, error={error_text}")
+                filled = self._source_cache_service.fill_alarm_event_handover_window(
+                    building=building, duty_date=duty_date, duty_shift=duty_shift,
+                    query_start=query_start, query_end=query_end, emit_log=emit_log,
+                )
+                self._raise_if_task_cancelled(task_id)
+                if not isinstance(filled, dict):
+                    raise RuntimeError("交接班告警补采未返回源文件")
+                return filled
+
+            # Alarm reads use independent API sessions and the existing global API capacity limit.
+            with ThreadPoolExecutor(max_workers=min(5, len(target_buildings)), thread_name_prefix="handover-alarm") as executor:
+                futures = {executor.submit(fill_building, building): building for building in dict.fromkeys(target_buildings)}
+                for future in as_completed(futures):
+                    building = futures[future]
+                    try:
+                        filled_entries.append(dict(future.result()))
+                    except SharedBridgeTaskCancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        error_text = str(exc)
+                        failed_entries.append({"building": building, "error": error_text})
+                        emit_log(f"[共享桥接][交接班告警][内网] 补采失败 building={building}, error={error_text}")
             if failed_entries and not filled_entries:
                 status = "failed"
                 stage_status = "failed"

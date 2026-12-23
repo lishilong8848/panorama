@@ -7,6 +7,8 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,6 +16,7 @@ from app.modules.shared_bridge.service import alarm_api_session_adapter as adapt
 from app.modules.shared_bridge.service import api_request_capacity as capacity
 from app.modules.shared_bridge.service.shared_bridge_store import SharedBridgeStore
 from app.modules.shared_bridge.service.shared_source_cache_service import FAMILY_ALARM_EVENT, SharedSourceCacheService
+from app.modules.shared_bridge.service.shared_bridge_runtime_service import SharedBridgeRuntimeService
 
 
 SITE = {"building": "A楼", "enabled": True, "host": "https://fake.invalid", "username": "fake", "password": "fake"}
@@ -76,7 +79,7 @@ class FakeBms:
         if path.endswith("/count"):
             return Response({"error_code": "00", "data": [{"event_level": 1, "count": 1}]})
         return Response({"error_code": "00", "data": {"page": {}, "event_list": [
-            {"event_level": 1, "content": "测试告警", "event_source": "机房/设备"}
+            {"event_level": 1, "content": "测试告警", "event_source": "机房/设备", "event_time": int(datetime(2026, 11, 3, 10).timestamp())}
         ]}})
 
     def close(self):
@@ -146,6 +149,41 @@ def test_incomplete_or_failed_export_never_registered(cache, monkeypatch, failur
         cache.fill_alarm_event_handover_window(building="A楼", duty_date="2026-11-03", duty_shift="day", query_start=START, query_end=END, emit_log=lambda _: None)
     assert not cache.store.list_source_cache_entries(source_family=FAMILY_ALARM_EVENT, status="ready", limit=20)
     assert not list(cache._tmp_root.rglob("alarm-*"))
+
+
+def test_exact_window_reuses_newer_covering_file_instead_of_overwriting(cache, monkeypatch):
+    FakeBms.instances = []
+    monkeypatch.setattr(adapter, "BmsReportApiSession", FakeBms)
+    common = dict(building="A楼", duty_date="2026-11-03", duty_shift="day", query_start=START, emit_log=lambda _: None)
+    first = cache.fill_alarm_event_handover_window(**common, query_end=END)
+    second = cache.fill_alarm_event_handover_window(**common, query_end="2026-11-03 17:00:00")
+    assert len(FakeBms.instances) == 1
+    assert first["file_path"] == second["file_path"]
+    payload = json.loads(Path(second["file_path"]).read_text(encoding="utf-8"))
+    assert payload["query_end"] == END
+    assert second["metadata"]["query_end"] == END
+
+
+def test_handover_alarm_buildings_collect_in_parallel_and_keep_partial_success():
+    runtime = Mock()
+    runtime._parse_datetime_text.side_effect = datetime.fromisoformat
+    runtime._bridge_emit.return_value = lambda _: None
+    barrier = threading.Barrier(2, timeout=3)
+
+    def fill(**kwargs):
+        barrier.wait()
+        if kwargs["building"] == "B楼":
+            raise RuntimeError("fake unavailable")
+        return {"building": kwargs["building"], "status": "ready"}
+
+    runtime._source_cache_service.fill_alarm_event_handover_window.side_effect = fill
+    SharedBridgeRuntimeService._run_alarm_event_window_query_internal(runtime, {"task_id": "test", "request": {
+        "buildings": ["A楼", "B楼"], "duty_date": "2026-11-03", "duty_shift": "day", "query_start": START, "query_end": END,
+    }})
+    result = runtime._store.complete_stage.call_args.kwargs["task_result"]
+    assert result["status"] == "partial_failed"
+    assert [entry["building"] for entry in result["source_units"]] == ["A楼"]
+    assert [entry["building"] for entry in result["failed_buildings"]] == ["B楼"]
 
 
 @pytest.mark.parametrize("phase", ["slot", "export", "timeout"])

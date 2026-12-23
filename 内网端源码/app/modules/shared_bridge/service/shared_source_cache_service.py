@@ -275,6 +275,7 @@ class SharedSourceCacheService:
         self._last_success_at = ""
         self._current_hour_bucket = ""
         self._active_latest_downloads: Dict[tuple[str, str, str, str], str] = {}
+        self._alarm_window_locks: Dict[str, threading.Lock] = {}
         self._building_latest_refresh_threads: Dict[tuple[str, str, str, str], threading.Thread] = {}
         self._manual_alarm_refresh_thread: threading.Thread | None = None
         self._manual_alarm_refresh: Dict[str, Any] = {
@@ -5502,11 +5503,57 @@ class SharedSourceCacheService:
         query_end_text = str(query_end or "").strip()
         if not query_start_text or not query_end_text:
             raise ValueError("交接班告警窗口补采缺少 query_start/query_end")
-        return self._fill_alarm_event_api(
-            building=building, bucket_kind="handover_window", bucket_key=duty_date_text,
-            duty_date=duty_date_text, duty_shift=duty_shift_text,
-            query_start=query_start_text, query_end=query_end_text, emit_log=emit_log,
-        )
+        from app.modules.shared_bridge.service.alarm_event_page_export_service import _parse_query_datetime
+
+        start_dt = _parse_query_datetime(query_start_text)
+        end_dt = _parse_query_datetime(query_end_text)
+        if start_dt is None or end_dt is None or end_dt <= start_dt or duty_shift_text not in {"day", "night"}:
+            raise ValueError("交接班告警窗口无效")
+        self._alarm_event_api_site(building)
+        with self._lock:
+            lock = self._alarm_window_locks.setdefault(building, threading.Lock())
+        deadline = time.monotonic() + self.history_fill_timeout_sec
+        while not lock.acquire(timeout=0.2):
+            if self._stop_event.is_set() or time.monotonic() >= deadline:
+                raise RuntimeError("等待同楼交接班告警采集超时或已取消")
+        try:
+            if self._stop_event.is_set():
+                raise RuntimeError("交接班告警窗口采集已取消")
+            target = self._source_target_path(
+                source_family=FAMILY_ALARM_EVENT, building=building, bucket_kind="handover_window",
+                bucket_key=duty_date_text, duty_date=duty_date_text, duty_shift=duty_shift_text,
+                source_path=Path("alarm.json"),
+            )
+            try:
+                existing = load_alarm_event_json(target)
+                existing_start = _parse_query_datetime(existing.get("query_start"))
+                existing_end = _parse_query_datetime(existing.get("query_end"))
+            except (OSError, ValueError, RuntimeError):
+                existing = {}
+                existing_start = existing_end = None
+            if (existing.get("building") == building and existing.get("bucket_kind") == "handover_window"
+                    and existing.get("bucket_key") == duty_date_text and existing_start is not None and existing_end is not None
+                    and existing_start <= start_dt and existing_end >= end_dt
+                    and all(isinstance(row, dict) and _parse_query_datetime(row.get("event_time")) is not None
+                            for row in existing.get("rows", []))):
+                emit_log(f"[共享缓存][交接班告警API][{building}] 复用已覆盖请求窗口的源文件")
+                return self._store_entry(
+                    source_family=FAMILY_ALARM_EVENT, building=building, bucket_kind="handover_window",
+                    bucket_key=duty_date_text, duty_date=duty_date_text, duty_shift=duty_shift_text,
+                    source_path=target, status="ready", metadata={
+                        "family": FAMILY_ALARM_EVENT, "building": building, "purpose": "handover_alarm_window",
+                        "duty_date": duty_date_text, "duty_shift": duty_shift_text,
+                        "row_count": existing["row_count"], "query_start": existing["query_start"],
+                        "query_end": existing["query_end"], "count_summary": existing.get("count_summary", {}),
+                    },
+                )
+            return self._fill_alarm_event_api(
+                building=building, bucket_kind="handover_window", bucket_key=duty_date_text,
+                duty_date=duty_date_text, duty_shift=duty_shift_text,
+                query_start=query_start_text, query_end=query_end_text, emit_log=emit_log,
+            )
+        finally:
+            lock.release()
 
     def _run_manual_alarm_refresh_impl(self) -> Dict[str, Any]:
         self._ensure_dirs()
