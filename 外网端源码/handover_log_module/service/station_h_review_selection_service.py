@@ -11,7 +11,8 @@ from typing import Any, Dict, Iterable, List, Sequence
 
 from app.core.app_state import AppStateRepository
 from handover_log_module.core.station_h_operating_cells import (
-    STATION_H_CARRY_READING_CELLS, STATION_H_PERCENT_CELLS, STATION_H_TEMPERATURE_CELLS,
+    STATION_H_CARRY_READING_CELLS, STATION_H_CRAC_READING_CELLS,
+    STATION_H_PERCENT_CELLS, STATION_H_TEMPERATURE_CELLS,
 )
 from pipeline_utils import get_app_dir
 from handover_log_module.service.training_management_payload_builder import normalize_training_rows, append_training_rows
@@ -242,6 +243,9 @@ class StationHReviewSelectionService:
                 raise ValueError("存在不可编辑的H楼运行数据单元格")
             if raw is None or (isinstance(raw, str) and not raw.strip()):
                 patch[cell] = None
+                continue
+            if cell in STATION_H_CRAC_READING_CELLS and isinstance(raw, str) and raw.strip() == "/":
+                patch[cell] = "/"
                 continue
             try:
                 if not isinstance(raw, (int, float, str)) or isinstance(raw, bool):

@@ -13,6 +13,7 @@ from app.modules.internal_bridge_http.service.internal_bridge_http_runner import
 from app.modules.shared_bridge.service.report_missing_notice import ReportMissingNoticeOutbox
 from app.modules.shared_bridge.service.shared_source_cache_service import SharedSourceCacheService
 from handover_log_module.service import handover_download_service as download
+from app.modules.shared_bridge.service import shared_source_cache_service as cache_module
 
 
 FAMILY = "handover_capacity_report_family"
@@ -43,6 +44,33 @@ def cache(tmp_path):
         "shared_bridge": {"enabled": True, "root_dir": str(root)},
         "internal_source_cache": {"enabled": True},
     }, store=store, emit_log=lambda _: None)
+
+
+def test_branch_daily_failure_preserves_api_reason(cache, monkeypatch):
+    worker = Mock()
+    worker.run_branch_power_only.return_value = {"success_files": [], "failed": [
+        {"building": "A楼", "error": "动环接口请求失败: ConnectionError"},
+    ]}
+    monkeypatch.setattr(cache_module, "HandoverDownloadService", Mock(return_value=worker))
+    with pytest.raises(RuntimeError, match="支路功率.*ConnectionError"):
+        cache._fill_branch_daily_latest(source_family="branch_power_family", building="A楼",
+                                        business_date="2026-12-24", emit_log=lambda _: None)
+
+
+def test_remote_job_failure_still_completes_internal_handover_receipt():
+    runtime = SharedBridgeRuntimeService.__new__(SharedBridgeRuntimeService)
+    runtime._store = Mock()
+    runtime._job_service = Mock()
+    runtime._job_service.fail_waiting_job.side_effect = KeyError("external job not present locally")
+    runtime._source_cache_service = Mock()
+    runtime._source_cache_service.fill_handover_history.side_effect = RuntimeError("动环接口请求失败: ConnectionError")
+    runtime._stage_claim_token = Mock(return_value="lease")
+    runtime._bridge_emit = Mock(return_value=lambda _: None)
+    runtime._run_handover_cache_fill_internal({"task_id": "bridge", "request": {"resume_job_id": "external",
+        "continuation_kind": "handover", "buildings": ["E楼"], "duty_date": "2026-12-24", "duty_shift": "night"}})
+    receipt = runtime._store.complete_stage.call_args.kwargs
+    assert receipt["stage_status"] == "failed"
+    assert "ConnectionError" in receipt["task_error"]
 
 
 @pytest.mark.parametrize("family", ["handover_log_family", FAMILY])

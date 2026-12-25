@@ -120,7 +120,7 @@ class HandoverDeliveryStateService:
 
     @staticmethod
     def public(manifest):
-        return {key: value for key, value in manifest.items() if key not in {"paths", "hashes", "text"}}
+        return {key: value for key, value in manifest.items() if key not in {"paths", "hashes", "text", "missing_notice_recipients"}}
 
     @staticmethod
     def artifacts_exist(manifest):

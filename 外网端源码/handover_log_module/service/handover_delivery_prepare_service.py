@@ -339,6 +339,7 @@ class HandoverDeliveryPrepareService:
                 "document_revision": document_revision,
                 "paths": {key: str(destination / name) for key, name in names.items()},
                 "hashes": hashes,
+                "missing_cells": signature.get("missing_cells", {}),
             }
         finally:
             # Only this invocation's private staging directory is disposable.

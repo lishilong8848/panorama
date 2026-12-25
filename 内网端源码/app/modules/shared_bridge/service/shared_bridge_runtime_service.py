@@ -236,7 +236,11 @@ class SharedBridgeRuntimeService:
         job_id = self._resume_job_id_from_task(task)
         if not job_id or self._job_service is None:
             return
-        self._job_service.fail_waiting_job(job_id, error_text=error_text, summary=summary)
+        try:
+            self._job_service.fail_waiting_job(job_id, error_text=error_text, summary=summary)
+        except KeyError:
+            # The waiting job is in the external task database; publish the internal receipt instead.
+            return
 
     @staticmethod
     def _normalize_text_list(values: Any) -> List[str]:
@@ -6016,6 +6020,7 @@ class SharedBridgeRuntimeService:
         request = task.get("request", {}) if isinstance(task.get("request", {}), dict) else {}
         continuation_kind = str(request.get("continuation_kind", "") or "").strip().lower()
         emit_log = self._bridge_emit(task_id=task_id, stage_id=stage_id, side="internal", claim_token=claim_token)
+        download_errors: List[str] = []
         try:
             if continuation_kind == "handover":
                 buildings = [
@@ -6034,14 +6039,19 @@ class SharedBridgeRuntimeService:
                     duty_date=duty_date,
                     duty_shift=duty_shift,
                     emit_log=emit_log,
+                    download_errors=download_errors,
                 )
                 capacity_entries = self._source_cache_service.fill_handover_capacity_history(
                     buildings=buildings,
                     duty_date=duty_date,
                     duty_shift=duty_shift,
                     emit_log=emit_log,
+                    download_errors=download_errors,
                 )
                 cached_entries = list(handover_entries) + list(capacity_entries)
+                if download_errors and not ({item.get("building") for item in handover_entries}
+                                            & {item.get("building") for item in capacity_entries}):
+                    raise RuntimeError(f"没有楼栋取得同班日志和容量源文件: {'；'.join(download_errors)}")
             elif continuation_kind == "day_metric":
                 selected_dates = [
                     str(item or "").strip()
@@ -6061,7 +6071,7 @@ class SharedBridgeRuntimeService:
             if not cached_entries:
                 if continuation_kind == "day_metric":
                     raise RuntimeError("缺少可复用的交接班源文件")
-                raise RuntimeError("共享缓存补采未生成任何源文件")
+                raise RuntimeError("共享缓存补采未生成任何源文件，请检查内网对应班次的采集日志")
             stage_result = {
                 "status": "ready_for_external",
                 "continuation_kind": continuation_kind,

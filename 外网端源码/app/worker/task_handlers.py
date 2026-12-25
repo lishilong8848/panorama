@@ -1309,6 +1309,8 @@ def handle_handover_prepare_delivery(config, payload, emit_log, runtime=None):
         manifest = workflow.state.for_session(session) if session else {}
         if not manifest.get("artifacts_ready") or manifest.get("generation_id") != payload["generation_id"]:
             raise RuntimeError("交接班成品已变化，请重新生成")
+        if manifest.get("missing_cells"):
+            workflow.notify_missing_cells(manifest, emit_log)
     else:
         manifest = workflow.prepare(
             payload["session_id"], payload["generation_id"], payload["expected_revision"], emit_log,

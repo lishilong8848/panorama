@@ -677,12 +677,13 @@ const STATION_H_OPERATING_GROUPS = [
   ] },
   ...[["配电室CRAC-01", "G"], ["电池室CRAC-01", "H"]].map(([title, column]) => ({
     title, fields: [
-      { cell: column + "8", label: "回风温度（℃）" },
-      { cell: column + "9", label: "回风湿度（%）", min: 0, max: 100 },
+      { cell: column + "8", label: "回风温度（℃）", allowSlash: true },
+      { cell: column + "9", label: "回风湿度（%）", min: 0, max: 100, allowSlash: true },
     ],
   })),
 ];
 const STATION_H_OPERATING_FIELDS = STATION_H_OPERATING_GROUPS.flatMap((group) => group.fields);
+const STATION_H_DECIMAL_RE = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 const stationHReadingText = (value) => value == null ? "" : String(value).trim();
 
 const HANDOVER_REVIEW_STATION_H_TEMPLATE = `
@@ -823,7 +824,8 @@ const HANDOVER_REVIEW_STATION_H_TEMPLATE = `
             <h3>{{ group.title }}</h3>
             <label v-for="field in group.fields" :key="field.cell" class="review-field">
               <span class="review-field-label">{{ field.label }}</span>
-              <input class="review-input" type="number" step="any" :min="field.min" :max="field.max"
+              <input class="review-input" :type="field.allowSlash ? 'text' : 'number'" step="any" :min="field.min" :max="field.max"
+                :placeholder="field.allowSlash ? '数值或 /' : undefined"
                 :value="operatingValues[field.cell]" :disabled="!state.batch.batch_key || !!operatingLoadError || attachmentUploading"
                 @input="setOperatingReading(field.cell, $event)" @change="saveOperatingReadings" />
             </label>
@@ -2601,7 +2603,15 @@ function mountHandoverStationHApp(Vue) {
 
       function setOperatingReading(cell, event) {
         operatingValues.value[cell] = event.target.value;
-        if (event.target.validity?.valid === false) operatingInvalid.value[cell] = true;
+        let invalid = event.target.validity?.valid === false;
+        const field = STATION_H_OPERATING_FIELDS.find((item) => item.cell === cell);
+        const text = stationHReadingText(event.target.value);
+        if (field?.allowSlash && text && text !== "/") {
+          const value = Number(text);
+          invalid = invalid || !STATION_H_DECIMAL_RE.test(text) || !Number.isFinite(value)
+            || (field.min != null && value < field.min) || (field.max != null && value > field.max);
+        }
+        if (invalid) operatingInvalid.value[cell] = true;
         else delete operatingInvalid.value[cell];
         operatingSaveError.value = "";
       }

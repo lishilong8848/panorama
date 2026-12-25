@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
+from datetime import datetime
 
 import pytest
 
@@ -109,6 +110,33 @@ def test_running_batch_progress_extends_idle_timeout(monkeypatch):
     assert clock[0] >= 2
     assert result["uploaded_count"] == 30
     assert len(internal.triggered) == 1
+
+
+@pytest.mark.parametrize("detail,success", [("A楼 页面无响应: 页面访问失败", True), ("A楼 登录失败，检查账号或密码", False)])
+def test_daily_capture_retries_temporary_page_failure_before_writing(monkeypatch, detail, success):
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    internal, bitable = FakeInternal(), FakeBitable()
+
+    def listing(**_kwargs):
+        if len(internal.triggered) == 1:
+            assert not bitable.deleted and not bitable.created
+            return {"files": internal.files[:-1],
+                    "capture_batch": {"batch_id": "batch-current", "status": "failed", "error": detail}}
+        return {"files": internal.files}
+
+    internal.list_system_screenshot_files = listing
+    service = module.SystemScreenshotUploadService({}, internal_client=internal, bitable_client_factory=lambda _: bitable)
+    date_text = datetime.now().date().isoformat()
+    if success:
+        assert service.run(capture_date=date_text)["uploaded_count"] == 30
+        assert clock[0] >= 60 and len(internal.triggered) == 2
+        assert not any(call["force"] for call in internal.triggered)
+    else:
+        with pytest.raises(RuntimeError, match="登录失败"):
+            service.run(capture_date=date_text)
+        assert len(internal.triggered) == 1 and not bitable.deleted
 
 
 def test_cancellation_during_wait_cancels_exact_internal_batch():

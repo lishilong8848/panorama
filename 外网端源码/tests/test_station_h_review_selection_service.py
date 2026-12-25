@@ -51,7 +51,22 @@ def test_operating_readings_persist_and_carry_only_equipment(tmp_path):
     assert "B6" not in values and values["G6"] == 8.62
 
 
-@pytest.mark.parametrize("changes", [{"B7": 101}, {"B9": -1}, {"G8": float("nan")}, {"B6": True}, {"B10": 0}])
+def test_crac_numbers_and_slashes_carry_across_shifts_and_restart(tmp_path):
+    service, _ = _service(tmp_path)
+    saved_day = {"G8": 25.6, "G9": "/", "H8": "/", "H9": 0}
+    assert service.save_operating_readings("2026-11-11", "day", {**saved_day, "H8": " / "}) == saved_day
+    assert service.resolve_operating_readings("2026-11-11", "night") == saved_day
+    saved_night = {"G8": "/", "G9": "/", "H8": 25.4, "H9": "/"}
+    assert service.save_operating_readings("2026-11-11", "night", {"G8": "/", "H8": "25.4", "H9": "/"}) == saved_night
+    restarted = StationHReviewSelectionService({}, app_state_repository=AppStateRepository(app_dir=tmp_path))
+    assert restarted.resolve_operating_readings("2026-11-12", "day") == saved_night
+    assert restarted.resolve_operating_readings("2026-11-11", "day") == saved_day
+
+
+@pytest.mark.parametrize("changes", [
+    {"B7": 101}, {"B9": -1}, {"G8": float("nan")}, {"B6": True}, {"B10": 0},
+    {"B6": "/"}, {"B7": "/"}, {"H9": 101}, {"G8": "//"},
+])
 def test_operating_readings_reject_invalid_patch_without_partial_save(tmp_path, changes):
     service, _ = _service(tmp_path)
     with pytest.raises(ValueError):
@@ -71,12 +86,13 @@ def test_h_readings_save_returns_same_shift_shared_fallback(tmp_path, monkeypatc
     ))
     data = {"duty_date": "2026-11-11", "duty_shift": "day"}
     save = review_routes.handover_review_station_h_save_operating_readings
-    payload = asyncio.run(save(request, {**data, "changes": {"G6": "9.3", "B7": 0}}))
+    payload = asyncio.run(save(request, {**data, "changes": {"G6": "9.3", "B7": 0, "H8": "/"}}))
     assert payload["temperature_overrides"] == ["G6"]
     assert payload["values"]["B6"] == "13.17"
     assert payload["values"]["G6"] == 9.3
     assert payload["values"]["B7"] == 0
     assert payload["values"]["G8"] == 25.6
+    assert payload["values"]["H8"] == "/"
     assert asyncio.run(save(request, {**data, "changes": {"G6": None}}))["values"]["G6"] == "8.62"
     assert shared == {"B7": "13.17", "D7": "8.62"}
 

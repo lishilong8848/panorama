@@ -23,6 +23,27 @@ FIELD = HandoverAttachmentStore.FIELD
 BUILDING_FIELD = "楼栋"
 
 
+def test_missing_cell_notice_sends_one_summary_per_enabled_recipient(monkeypatch, tmp_path):
+    workflow = workflow_module.HandoverDeliveryWorkflowService({"_global_paths": {"runtime_state_root": tmp_path}})
+    session = {"building": "E楼", "session_id": f"E楼|{BATCH}", "batch_key": BATCH, "revision": 2}
+    workflow.state.begin(session, "current")
+    current = workflow.state.update(session["session_id"], "current", artifacts_ready=True,
+        missing_cells={"交接班日志": {"H6": "供油可用时长"}, "容量报表": {"G12": "8小时平均功率", "U15": "供油可用时长"}})
+    send = Mock()
+    client = SimpleNamespace(timeout=30, request_retry_count=3, send_text_message=send)
+    delivery = SimpleNamespace(_recipients_for_building=lambda name: [
+        {"open_id": "ou_building", "note": "E"}, {"open_id": "ou_person", "note": "李世龙E"},
+    ] if name == "E楼" else [{"open_id": "ou_other", "note": "其它楼"}], _build_feishu_client=lambda: client)
+    monkeypatch.setattr(workflow_module, "ReviewLinkDeliveryService", lambda *_, **__: delivery)
+    workflow.notify_missing_cells(current, lambda _: None)
+    workflow.notify_missing_cells(current, lambda _: None)
+    assert {call.kwargs["receive_id"] for call in send.call_args_list} == {"ou_building", "ou_person"}
+    assert send.call_count == 2
+    for call in send.call_args_list:
+        assert all(token in call.kwargs["text"] for token in ("E楼", "H6", "G12", "U15"))
+    assert "missing_notice_recipients" not in workflow.state.public(workflow.state.get(session["session_id"]))
+
+
 def _building_label(building):
     return HandoverDailyReportBitableExportService._building_text(building)
 
@@ -413,6 +434,7 @@ def test_history_repair_action_is_only_enabled_for_confirmed_history_with_both_f
 
 def test_prepared_download_requires_current_generation(monkeypatch, tmp_path):
     from fastapi import HTTPException
+    from openpyxl import Workbook
     from app.modules.handover_review.api import routes
 
     config = {"paths": {"runtime_state_root": tmp_path}}
@@ -431,8 +453,17 @@ def test_prepared_download_requires_current_generation(monkeypatch, tmp_path):
     assert pending.value.status_code == 409
     artifacts = {}
     for name in ("log", "capacity", "image", "text"):
-        path = tmp_path / name
-        path.write_bytes(b"prepared")
+        if name == "log":
+            path = tmp_path / "log.xlsx"
+            workbook = Workbook()
+            workbook.active.title = routes.HANDOVER_LOG_SHEET
+            workbook.active["A1"] = "日志"
+            routes.apply_handover_log_print_profile(workbook.active, fill_width=True)
+            workbook.save(path)
+            workbook.close()
+        else:
+            path = tmp_path / name
+            path.write_bytes(b"prepared")
         artifacts[name] = str(path)
     state.update(session["session_id"], "new", status="ready", artifacts_ready=True, revision=2, paths=artifacts)
     with pytest.raises(HTTPException) as stale:
@@ -549,7 +580,7 @@ def test_manual_h_upload_uses_saved_content_without_other_building_sessions(bita
     }
     service._station_h_review_selection_service = SimpleNamespace(
         get_selection=Mock(return_value=selection), resolve_selection=Mock(return_value=selection),
-        resolve_operating_readings=Mock(return_value={"B6": 13.17, "G6": 8.62, "B7": 0, "H9": 82.1}),
+        resolve_operating_readings=Mock(return_value={"B6": 13.17, "G6": 8.62, "B7": 0, "H8": "/", "H9": 82.1}),
     )
     service._cloud_sheet_sync_service = HandoverAttachmentDeliveryService(
         {}, store=store, output_root=tmp_path / "supplement",
@@ -582,6 +613,7 @@ def test_manual_h_upload_uses_saved_content_without_other_building_sessions(bita
         assert sheet["B12"].value is None
         assert (sheet["B6"].value, sheet["G6"].value, sheet["B7"].value, sheet["H9"].value) == (13.17, 8.62, 0, 82.1)
         assert (sheet["G7"].value, sheet["H7"].value, sheet["G8"].value) == ("配电室CRAC-01", "电池室CRAC-01", 25.6)
+        assert sheet["H8"].value == "/"
         # 值班关注点图片不再嵌入日志表，只作为独立附件（上面已断言记录含 H_duty_focus.png）
         assert len(sheet._images) == 0
         # 新事件处理 2 条记录 → 主表逐行（19、20），不再进「分类续表」

@@ -9,6 +9,8 @@ from handover_log_module.service.handover_delivery_state_service import Handover
 from handover_log_module.service.handover_generation_guard import try_host_file_lock
 from handover_log_module.service.review_session_service import ReviewSessionConflictError, ReviewSessionService
 from handover_log_module.service.handover_attachment_store import HandoverAttachmentStore, attachment_record_lock
+from handover_log_module.service.review_link_delivery_service import ReviewLinkDeliveryService
+from pipeline_utils import resolve_config_path
 
 
 class HandoverDeliveryWorkflowService:
@@ -46,15 +48,63 @@ class HandoverDeliveryWorkflowService:
                         )
                     except ReviewSessionConflictError as exc:
                         raise HandoverDeliveryPrepareRetryableError(str(exc)) from exc
-                return self.state.update(
+                manifest = self.state.update(
                     session_id, generation_id, status="ready", artifacts_ready=True,
                     paths=result["paths"], hashes=result["hashes"], revision=int(session["revision"]), error="",
                     document_revision=result["document_revision"],
+                    missing_cells=result.get("missing_cells", {}),
                 )
         except Exception as exc:
             if self.state.get(session_id).get("generation_id") == generation_id:
                 self.state.update(session_id, generation_id, status="failed", artifacts_ready=False, error=str(exc))
             raise
+        self.notify_missing_cells(manifest, emit_log)
+        return manifest
+
+    def notify_missing_cells(self, manifest, emit_log):
+        missing = manifest.get("missing_cells")
+        if not missing:
+            return
+        building = manifest["building"]
+        session_id, generation_id = manifest["session_id"], manifest["generation_id"]
+        try:
+            current = self.state.get(session_id)
+            if current.get("generation_id") != generation_id or not current.get("artifacts_ready"):
+                return
+            delivery = ReviewLinkDeliveryService(self.runtime_config, config_path=resolve_config_path())
+            rows = delivery._recipients_for_building(building)
+            recipients = {row["open_id"] for row in rows if row["open_id"].startswith(("ou_", "oc_"))}
+            if not any(row["note"] in {"李世龙", "李世龙" + building[0]} and row["open_id"].startswith("ou_") for row in rows):
+                candidates = {row["open_id"] for name in self.BUILDINGS for row in delivery._recipients_for_building(name)
+                              if row["note"] in {"李世龙", "李世龙" + name[0]} and row["open_id"].startswith("ou_")}
+                if len(candidates) == 1:
+                    recipients.update(candidates)
+                else:
+                    emit_log(f"[交接班][缺项提醒] {building} 未找到唯一启用的李世龙接收配置")
+            sent = set(current.get("missing_notice_recipients", []))
+            pending = recipients - sent
+            if not pending:
+                if not recipients:
+                    emit_log(f"[交接班][缺项提醒] {building} 未配置可用接收人")
+                return
+            date, shift = manifest["batch_key"].split("|", 1)
+            lines = [f"【交接班数据待核对】{building} {date} {'白班' if shift == 'day' else '夜班'}",
+                     "成品已生成，以下位置缺数据或未填全，请核对后按需补填："]
+            lines.extend(f"{sheet}：" + "、".join(f"{cell}（{label}）" for cell, label in cells.items())
+                         for sheet, cells in missing.items())
+            client = delivery._build_feishu_client()
+            client.timeout = min(client.timeout, 5)
+            client.request_retry_count = 0  # A message with an uncertain receipt is not blindly replayed.
+            for recipient in sorted(pending):
+                try:
+                    client.send_text_message(receive_id=recipient, receive_id_type="chat_id" if recipient.startswith("oc_") else "open_id",
+                                             text="\n".join(lines))
+                    sent.add(recipient)
+                except Exception as exc:
+                    emit_log(f"[交接班][缺项提醒] {building} 飞书消息未确认: {type(exc).__name__}")
+            self.state.update(session_id, generation_id, missing_notice_recipients=sorted(sent))
+        except Exception as exc:
+            emit_log(f"[交接班][缺项提醒] {building} 通知未完成，不影响成品: {type(exc).__name__}")
 
     def prepare_sessions(self, sessions, emit_log, *, confirm_unconfirmed=False, runtime=None):
         def prepare_one(session):

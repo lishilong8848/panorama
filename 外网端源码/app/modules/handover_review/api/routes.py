@@ -7201,6 +7201,18 @@ def handover_review_prepare_delivery(
             if current.get("status") in state.ACTIVE and not current.get("job_id"):
                 raise HTTPException(status_code=409, detail="本楼成品正在生成，请稍后刷新")
             reuse = bool(current.get("artifacts_ready")) and state.artifacts_exist(current)
+            if not reuse:
+                try:
+                    saved = ReviewBuildingDocumentStore(config=config, building=building).get_document(session_id)
+                except (OSError, sqlite3.Error) as exc:
+                    raise HTTPException(status_code=409, detail="暂时无法核对审核数据，请刷新后重试") from exc
+                if isinstance(saved, dict) and isinstance(saved.get("document"), dict):
+                    if int(saved.get("revision") or 0) != document_revision:
+                        raise HTTPException(status_code=409, detail="审核内容已变更，请刷新页面后重新提交")
+                    cells = HandoverCapacityReportService.extract_tracked_cells_from_review_document(saved["document"])
+                    valid, error = HandoverCapacityReportService._validate_capacity_overlay_inputs(cells)
+                    if not valid:
+                        raise HTTPException(status_code=409, detail=f"{error}；请在审核页补齐并保存后再提交")
             generation_id = current["generation_id"] if reuse else secrets.token_hex(16)
             manifest = (
                 state.update(session_id, generation_id, upload_error="", job_id="")

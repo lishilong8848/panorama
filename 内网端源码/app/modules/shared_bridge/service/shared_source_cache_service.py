@@ -4434,7 +4434,7 @@ class SharedSourceCacheService:
         )
         success_files = result.get("success_files", []) if isinstance(result.get("success_files", []), list) else []
         if not success_files:
-            raise RuntimeError(f"{family_label}整日源文件下载失败: {building}")
+            raise RuntimeError(f"{family_label}整日源文件下载失败: {building}，{self._handover_download_error(result)}")
         item = success_files[0]
         source_path = Path(str(item.get("file_path", "") or "").strip())
         if not source_path.exists():
@@ -5044,7 +5044,8 @@ class SharedSourceCacheService:
             raise ValueError("交接班目标班次尚未开始")
         return query_end.strftime("%Y-%m-%d %H:%M:%S")
 
-    def fill_handover_history(self, *, buildings: List[str], duty_date: str, duty_shift: str, emit_log: Callable[[str], None]) -> List[Dict[str, Any]]:
+    def fill_handover_history(self, *, buildings: List[str], duty_date: str, duty_shift: str, emit_log: Callable[[str], None],
+                              download_errors: List[str] | None = None) -> List[Dict[str, Any]]:
         self._ensure_internal_source_writer("交接班历史源文件补采")
         normalized_shift = str(duty_shift or "").strip().lower()
         if normalized_shift not in {"day", "night"}:
@@ -5068,6 +5069,8 @@ class SharedSourceCacheService:
         result = service.run(buildings=buildings, duty_date=duty_date, duty_shift=normalized_shift,
                              end_time=self._handover_shift_query_end(duty_date, normalized_shift),
                              switch_network=False, reuse_cached=False, emit_log=emit_log)
+        if download_errors is not None and result.get("failed"):
+            download_errors.append(f"交接班日志: {self._handover_download_error(result)}")
         success_files = result.get("success_files", []) if isinstance(result.get("success_files", []), list) else []
         for item in success_files:
             building = str(item.get("building", "") or "").strip()
@@ -5089,7 +5092,8 @@ class SharedSourceCacheService:
             )
         return output
 
-    def fill_handover_capacity_history(self, *, buildings: List[str], duty_date: str, duty_shift: str, emit_log: Callable[[str], None]) -> List[Dict[str, Any]]:
+    def fill_handover_capacity_history(self, *, buildings: List[str], duty_date: str, duty_shift: str, emit_log: Callable[[str], None],
+                                       download_errors: List[str] | None = None) -> List[Dict[str, Any]]:
         self._ensure_internal_source_writer("交接班容量历史源文件补采")
         normalized_shift = str(duty_shift or "").strip().lower()
         if normalized_shift not in {"day", "night"}:
@@ -5119,6 +5123,8 @@ class SharedSourceCacheService:
             reuse_cached=False,
             emit_log=emit_log,
         )
+        if download_errors is not None and result.get("failed"):
+            download_errors.append(f"容量报表: {self._handover_download_error(result)}")
         success_files = result.get("success_files", []) if isinstance(result.get("success_files", []), list) else []
         for item in success_files:
             building = str(item.get("building", "") or "").strip()

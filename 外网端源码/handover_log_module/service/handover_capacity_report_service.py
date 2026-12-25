@@ -111,6 +111,18 @@ _CAPACITY_TRACKED_CELLS = (
     *CapacityRoomInputsService.tracked_cells(),
 )
 _CAPACITY_SYNC_REQUIRED_CELLS = ("H6", "F8", "B6", "D6", "F6", "B13", "D13")
+_CAPACITY_REVIEW_INPUTS = {
+    "H6": ("供油可用时长", ("U15",)),
+    "F8": ("蓄冷罐后备时间", ("AD22", "AD23")),
+    "B6": ("PUE", ("V62",)),
+    "D6": ("总负荷", ("O62",)),
+    "F6": ("IT总负荷", ("S62",)),
+    "B13": ("总规划机柜数", ("AB58",)),
+    "D13": ("实际上电机柜数", ("AC58",)),
+    "C3": ("交班人员", ("M6",)),
+    "G3": ("接班人员", ("U6",)),
+}
+_UNFILLED_CAPACITY_VALUES = {"", "/", "-", "--"}
 _CAPACITY_LOAD_RATE_ROWS = (12, 13, 14, 15)
 _CAPACITY_LOAD_RATE_DENOMINATOR = 10000.0
 _CAPACITY_PERCENT_NUMBER_FORMAT = "0.00%"
@@ -1186,8 +1198,8 @@ class HandoverCapacityReportService:
             return "", ""
         west_match = re.search(r"西区\s*([+-]?\d+(?:\.\d+)?)", text)
         east_match = re.search(r"东区\s*([+-]?\d+(?:\.\d+)?)", text)
-        if west_match and east_match:
-            return _text(west_match.group(1)), _text(east_match.group(1))
+        if "西区" in text or "东区" in text:
+            return (west_match.group(1) if west_match else "", east_match.group(1) if east_match else "")
         numbers = re.findall(r"[+-]?\d+(?:\.\d+)?", text)
         if len(numbers) >= 2:
             return _text(numbers[0]), _text(numbers[1])
@@ -1836,6 +1848,10 @@ class HandoverCapacityReportService:
             overlay["G7"] = _text(handover.get("B4")) or "/"
         output = {cell: value for cell, value in overlay.items() if value != ""}
         output.update(self._capacity_room_overlay_values(building=building, handover_cells=handover))
+        for _, targets in _CAPACITY_REVIEW_INPUTS.values():
+            for cell in targets:
+                if _text(output.get(cell)) in _UNFILLED_CAPACITY_VALUES:
+                    output[cell] = "/"
         return output
 
     @staticmethod
@@ -1958,6 +1974,8 @@ class HandoverCapacityReportService:
         for row_idx in _CAPACITY_LOAD_RATE_ROWS:
             g_cell = f"G{row_idx}"
             raw_value = overlay.get(g_cell, sheet[g_cell].value)
+            if isinstance(raw_value, str) and raw_value.lstrip().startswith("="):
+                continue  # Formula references are not power readings.
             g_value = cls._to_float_cell_value(raw_value)
             if g_value is None:
                 continue
@@ -2029,13 +2047,8 @@ class HandoverCapacityReportService:
         for row_idx in _CAPACITY_LOAD_RATE_ROWS:
             if row_idx in current_rates:
                 payload[f"J{row_idx}"] = float(current_rates[row_idx])
-        if payload:
-            payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         return payload
-
-    @staticmethod
-    def _is_current_load_rate_warning(warning: str) -> bool:
-        return _text(warning).startswith("当前容量表G")
 
     @staticmethod
     def _session_load_rates(raw: Dict[str, Any] | None) -> Dict[int, float]:
@@ -2073,12 +2086,14 @@ class HandoverCapacityReportService:
         duty_shift: str,
         overlay_values: Dict[str, Any] | None,
         emit_log: Callable[[str], None],
-    ) -> tuple[Dict[str, float], str, Dict[str, Any]]:
+    ) -> tuple[Dict[str, Any], str, Dict[str, Any]]:
         current_rates = self._current_load_rates_from_sheet(sheet, overlay_values=overlay_values)
         missing_rows = [row_idx for row_idx in _CAPACITY_LOAD_RATE_ROWS if row_idx not in current_rates]
+        unavailable = {f"{col}{row}": "/" for row in missing_rows for col in ("J", "M")}
         if not current_rates:
             missing_cells = ",".join(f"G{row_idx}" for row_idx in missing_rows) or "G12:G15"
-            return {}, f"当前容量表{missing_cells}为空，未计算平均负载率和变化率", {}
+            return (unavailable, f"当前容量表{missing_cells}无有效平均功率，未计算平均负载率和变化率",
+                    self._capacity_load_rates_payload(current_rates))
         previous_rates, warning = self._load_previous_capacity_load_rates(
             building=building,
             duty_date=duty_date,
@@ -2088,10 +2103,10 @@ class HandoverCapacityReportService:
         )
         if missing_rows:
             missing_cells = ",".join(f"G{row_idx}" for row_idx in missing_rows)
-            current_warning = f"当前容量表{missing_cells}为空，平均负载率和变化率不完整"
+            current_warning = f"当前容量表{missing_cells}无有效平均功率，平均负载率和变化率不完整"
             warning = "; ".join([item for item in [current_warning, warning] if _text(item)])
         return (
-            self._build_load_rate_cell_values(current_rates, previous_rates),
+            {**unavailable, **self._build_load_rate_cell_values(current_rates, previous_rates)},
             warning,
             self._capacity_load_rates_payload(current_rates),
         )
@@ -2105,11 +2120,11 @@ class HandoverCapacityReportService:
         duty_shift: str,
         overlay_values: Dict[str, Any] | None,
         emit_log: Callable[[str], None],
-    ) -> tuple[Dict[str, float], str, Dict[str, Any]]:
+    ) -> tuple[Dict[str, Any], str, Dict[str, Any]]:
         path = Path(_text(capacity_output_file))
         if not _text(capacity_output_file) or not path.exists() or not path.is_file():
             return {}, "", {}
-        workbook = load_workbook_quietly(path, data_only=True, read_only=True)
+        workbook = load_workbook_quietly(path, read_only=True)
         try:
             sheet_name = self._sheet_name(workbook, _text(self._template_cfg().get("sheet_name")))
             return self._build_load_rate_values_for_sheet(
@@ -2373,7 +2388,24 @@ class HandoverCapacityReportService:
             "error": error,
             "file": file_fingerprint,
             "values": payload["values"],
+            "missing_cells": self._missing_capacity_cells(overlay_values),
         }
+
+    @staticmethod
+    def _missing_capacity_cells(values: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+        log_cells: Dict[str, str] = {}
+        capacity_cells: Dict[str, str] = {}
+        for source, (label, targets) in _CAPACITY_REVIEW_INPUTS.items():
+            for cell in targets:
+                if _text(values.get(cell)) in _UNFILLED_CAPACITY_VALUES:
+                    log_cells[source] = label
+                    capacity_cells[cell] = label
+        for row in _CAPACITY_LOAD_RATE_ROWS:
+            if values.get(f"J{row}") == "/":
+                capacity_cells[f"G{row}"] = "8小时平均功率"
+                capacity_cells[f"J{row}"] = "平均负载率"
+                capacity_cells[f"M{row}"] = "变化率"
+        return {sheet: cells for sheet, cells in (("交接班日志", log_cells), ("容量报表", capacity_cells)) if cells}
 
     def _shared_substation_110kv_for_batch(
         self,
@@ -2692,14 +2724,13 @@ class HandoverCapacityReportService:
             "warnings": warnings,
         }
 
-    def _validate_capacity_overlay_inputs(self, handover_cells: Dict[str, Any]) -> tuple[bool, str]:
+    @staticmethod
+    def _validate_capacity_overlay_inputs(handover_cells: Dict[str, Any]) -> tuple[bool, str]:
         handover = handover_cells if isinstance(handover_cells, dict) else {}
-        missing_cells = [cell for cell in _CAPACITY_SYNC_REQUIRED_CELLS if not _text(handover.get(cell))]
-        if missing_cells:
-            return False, f"容量报表待补写输入不完整: 缺少{','.join(missing_cells)}"
-        west_tank, east_tank = self._derive_tank_pair_from_f8(handover.get("F8"))
-        if not west_tank or not east_tank:
-            return False, "容量报表待补写输入不完整: F8 未解析出西区/东区数字"
+        missing_cells = [cell for cell in _CAPACITY_SYNC_REQUIRED_CELLS if _text(handover.get(cell)) in _UNFILLED_CAPACITY_VALUES]
+        if len(missing_cells) == len(_CAPACITY_SYNC_REQUIRED_CELLS):
+            labels = '、'.join(f"{cell}（{_CAPACITY_REVIEW_INPUTS[cell][0]}）" for cell in missing_cells)
+            return False, f"容量报表待补写输入不完整: 缺少{labels}"
         return True, ""
 
     def sync_overlay_for_existing_report(
@@ -2790,24 +2821,17 @@ class HandoverCapacityReportService:
                     overlay_values=overlay_values,
                     emit_log=emit_log,
                 )
-                if load_rate_values:
-                    overlay_values.update(load_rate_values)
+                if any(cell.startswith("J") and value != "/" for cell, value in load_rate_values.items()):
                     emit_log(
                         "[交接班][容量报表][补写] 平均负载率计算完成 "
                         f"building={building}, J12={load_rate_values.get('J12', '-')}, M12={load_rate_values.get('M12', '-')}"
                     )
+                overlay_values.update(load_rate_values)
                 if load_rate_warning:
                     emit_log(
                         "[交接班][容量报表][补写] 平均负载率计算警告 "
                         f"building={building}, warning={load_rate_warning}"
                     )
-                    if self._is_current_load_rate_warning(load_rate_warning):
-                        return self._build_capacity_sync_payload(
-                            status="failed",
-                            error=load_rate_warning,
-                            input_signature=input_signature,
-                            capacity_load_rates=load_rate_payload,
-                        )
                 self._apply_capacity_cell_adjustments(overlay_values, building=building, emit_log=emit_log)
                 self._inject_capacity_water_reserve_value(
                     overlay_values,
@@ -2949,7 +2973,6 @@ class HandoverCapacityReportService:
             warnings.append(previous_oil_warning)
         if not _text(oil_current.get("first")) and not _text(oil_current.get("second")):
             warnings.append("当前班次油量未识别，容量表U13/X13将为空")
-        load_rate_blocking_error = ""
 
         current_alarm = self._normalize_alarm_summary(current_alarm_summary)
         previous_alarm = self._normalize_alarm_summary(previous_alarm_summary)
@@ -3063,8 +3086,8 @@ class HandoverCapacityReportService:
                 overlay_values=cell_values,
                 emit_log=emit_log,
             )
-            if load_rate_values:
-                cell_values.update(load_rate_values)
+            cell_values.update(load_rate_values)
+            if any(cell.startswith("J") and value != "/" for cell, value in load_rate_values.items()):
                 emit_log(
                     "[交接班][容量报表][负载率] 当前班次计算完成 "
                     f"building={building_text}, "
@@ -3072,8 +3095,6 @@ class HandoverCapacityReportService:
                 )
             if load_rate_warning:
                 warnings.append(load_rate_warning)
-                if self._is_current_load_rate_warning(load_rate_warning):
-                    load_rate_blocking_error = load_rate_warning
             self._apply_capacity_cell_adjustments(cell_values, building=building_text, emit_log=emit_log)
             self._inject_capacity_water_reserve_value(
                 cell_values,
@@ -3110,13 +3131,6 @@ class HandoverCapacityReportService:
             capacity_sync = self._build_capacity_sync_payload(
                 status="pending_input",
                 error=validation_error,
-                input_signature=input_signature,
-                capacity_load_rates=load_rate_payload,
-            )
-        elif load_rate_blocking_error:
-            capacity_sync = self._build_capacity_sync_payload(
-                status="failed",
-                error=load_rate_blocking_error,
                 input_signature=input_signature,
                 capacity_load_rates=load_rate_payload,
             )

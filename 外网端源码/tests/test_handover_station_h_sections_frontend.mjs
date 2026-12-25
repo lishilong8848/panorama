@@ -217,14 +217,14 @@ globalThis.fetch = async (url, options) => {
     payload = { ...recorded, operating_readings: { values: { B6: 13.17, G6: 8.62, B7: 6 } } };
   } else if (path.endsWith("/operating-readings")) {
     assert.deepEqual(JSON.parse(options.body), {
-      duty_date: batch.duty_date, duty_shift: batch.duty_shift, changes: { B7: "0" },
+      duty_date: batch.duty_date, duty_shift: batch.duty_shift, changes: { B7: "0", G9: "/", H8: "25.4" },
     });
     if (failReadings) {
       return new Response(JSON.stringify({ detail: "状态库暂不可用" }), {
         status: 503, headers: { "Content-Type": "application/json" },
       });
     }
-    payload = { values: { B6: 13.17, G6: 8.62, B7: 0 } };
+    payload = { values: { B6: 13.17, G6: 8.62, B7: 0, G9: "/", H8: 25.4 } };
   } else if (path.endsWith("/upload")) {
     payload = { job: { job_id: "job-readings" } };
   } else if (path === "/api/jobs/job-readings") {
@@ -236,8 +236,15 @@ globalThis.fetch = async (url, options) => {
 };
 await page.refreshStatus();
 assert.equal(page.operatingGroups.flatMap((group) => group.fields).length, 9);
+assert.deepEqual(page.operatingGroups.flatMap((group) => group.fields.filter((field) => field.allowSlash)
+  .map((field) => field.cell)), ["G8", "G9", "H8", "H9"]);
 assert.equal(page.operatingValues.value.B6, "13.17");
+page.setOperatingReading("G9", { target: { value: "101", validity: { valid: true } } });
+assert.equal(await page.saveOperatingReadings(), false);
+assert.equal(readingCalls.some((path) => path.endsWith("/operating-readings")), false);
 page.setOperatingReading("B7", { target: { value: "0" } });
+page.setOperatingReading("G9", { target: { value: "/" } });
+page.setOperatingReading("H8", { target: { value: "25.4" } });
 await page.uploadStationHAttachment();
 assert.equal(page.operatingValues.value.B7, "0");
 assert.equal(page.operatingDirty.value, true);
@@ -246,6 +253,8 @@ assert.equal(readingCalls.some((path) => path.endsWith("/upload")), false);
 failReadings = false;
 await page.uploadStationHAttachment();
 assert.equal(page.operatingDirty.value, false);
+assert.equal(page.operatingValues.value.G9, "/");
+assert.equal(page.operatingValues.value.H8, "25.4");
 assert.deepEqual(readingCalls.slice(-3), [
   "/api/handover/review/station-h/operating-readings",
   "/api/handover/review/station-h/upload",

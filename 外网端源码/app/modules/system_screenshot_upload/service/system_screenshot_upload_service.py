@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List
 
 from app.modules.feishu.service.bitable_client_runtime import FeishuBitableClient
-from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient
+from app.modules.internal_bridge_http.service.acquisition_errors import is_temporary_acquisition_error
+from app.modules.internal_bridge_http.service.client import InternalBridgeHttpClient, InternalBridgeHttpError
 
 
 DEFAULT_TARGETS: List[Dict[str, str]] = [
@@ -379,10 +380,17 @@ class SystemScreenshotUploadService:
         last_wait_log_at = 0.0
         last_missing: List[str] = []
         retriggered_after_join = False
+        capture_retries = 0
         progress_pairs: set[tuple[str, str]] = set()
         while True:
             check_cancelled()
-            listing = internal.list_system_screenshot_files(capture_date=date_text)
+            try:
+                listing = internal.list_system_screenshot_files(capture_date=date_text)
+            except InternalBridgeHttpError as exc:
+                if not is_temporary_acquisition_error(exc) or time.monotonic() >= deadline:
+                    raise
+                wait_poll(min(15, max(0, deadline - time.monotonic())))
+                continue
             batch = _dict(listing.get("capture_batch"))
             files = listing.get("files", []) if isinstance(listing, dict) else []
             by_pair = {}
@@ -419,11 +427,25 @@ class SystemScreenshotUploadService:
                 progress_pairs.update(new_pairs)
                 if capture_batch_id and batch.get("batch_id") == capture_batch_id and batch.get("status") == "running":
                     deadline = min(hard_deadline, time.monotonic() + wait_timeout)
-            if not missing or time.monotonic() >= deadline:
+            if not missing:
                 break
             if capture_batch_id and batch.get("batch_id") == capture_batch_id:
                 if batch.get("status") in {"failed", "cancelled"}:
-                    raise RuntimeError(f"内网端截图批次{batch['status']}: {batch.get('error') or ','.join(missing)}")
+                    detail = batch.get("error") or ','.join(missing)
+                    delay = 60 * (capture_retries + 1)
+                    if (batch["status"] == "failed" and should_trigger and not force_capture and capture_retries < 2
+                            and date_text == datetime.now().date().isoformat()
+                            and time.monotonic() + delay < hard_deadline and is_temporary_acquisition_error(detail)):
+                        capture_retries += 1
+                        log(f"[系统截图上传] 动环页面暂不可用，{delay} 秒后仅补齐缺图: {detail}")
+                        wait_poll(delay)
+                        if date_text != datetime.now().date().isoformat():
+                            raise RuntimeError("截图补采等待期间当日批次已过期，未上传")
+                        trigger_result = internal.run_system_screenshot_capture(capture_date=date_text, force=False)
+                        capture_batch_id = str(trigger_result.get("batch_id", "") or "")
+                        deadline = min(hard_deadline, time.monotonic() + wait_timeout)
+                        continue
+                    raise RuntimeError(f"内网端截图批次{batch['status']}: {detail}")
                 if (force_capture and not retriggered_after_join
                         and trigger_result.get("status") == "running"
                         and batch.get("status") in {"success", "skipped"}):
@@ -437,6 +459,8 @@ class SystemScreenshotUploadService:
                     capture_batch_id = str(trigger_result.get("batch_id", "") or "")
                     progress_pairs.clear()
                     continue
+            if time.monotonic() >= deadline:
+                break
             wait_reason = "等待最新截图完成" if fresh_since is not None else "等待内网端截图完成"
             should_log = missing != last_missing or time.monotonic() - last_wait_log_at >= 60
             if should_log:

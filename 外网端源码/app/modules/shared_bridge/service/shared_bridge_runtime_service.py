@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List
 import requests
 
 from app.config.config_adapter import normalize_role_mode as normalize_deployment_role_mode, resolve_shared_bridge_paths
+from app.modules.internal_bridge_http.service.acquisition_errors import is_temporary_acquisition_error
 from app.modules.report_pipeline.service.monthly_bridge_service import (
     delete_bridge_resume_run,
     list_bridge_pending_resume_runs,
@@ -797,6 +798,7 @@ class SharedBridgeRuntimeService:
         task: Dict[str, Any],
         marker_prefix: str,
         reason: str,
+        preserve_download_scope: bool = False,
     ) -> bool:
         if self._job_service is None:
             return False
@@ -813,12 +815,16 @@ class SharedBridgeRuntimeService:
         request = task.get("request", {}) if isinstance(task.get("request", {}), dict) else {}
         business_date = self._branch_power_business_date_from_task(task)
         buildings = self._branch_power_expected_buildings_from_task(task)
+        download_buildings = (
+            self._normalize_text_list(request.get("download_buildings") or request.get("buildings"))
+            if preserve_download_scope else []
+        ) or buildings
         if not business_date:
             self._emit_system_log(f"[共享桥接] 任务={old_task_id or '-'} {reason}，但缺少业务日期，无法自动重派")
             return False
         bridge_kwargs = {
-            "buildings": buildings,
-            "download_buildings": buildings,
+            "buildings": download_buildings,
+            "download_buildings": download_buildings,
             "resume_job_id": job_id,
             "target_bucket_key": business_date,
             "target_business_date": business_date,
@@ -889,16 +895,18 @@ class SharedBridgeRuntimeService:
         task: Dict[str, Any],
         status: str,
         error_text: str,
+        temporary_collection: bool = False,
     ) -> bool:
         if self._job_service is None:
             return False
-        if not self._is_retryable_source_index_wait_error(error_text):
+        if not temporary_collection and not self._is_retryable_source_index_wait_error(error_text):
             return False
         status_text = str(status or "").strip().lower()
         if status_text not in {"success", "stale", "failed", "partial_failed"}:
             return False
         feature = str(task.get("feature", "") or "").strip().lower()
         old_task_id = str(task.get("task_id", "") or "").strip()
+        retry_reason = "内网采集暂不可用" if temporary_collection else "源文件索引失效"
         request = task.get("request", {}) if isinstance(task.get("request", {}), dict) else {}
         marker = f"source_index_invalid_ready_refill:{job_id}:{old_task_id}:{feature}"
         now_monotonic = time.monotonic()
@@ -995,18 +1003,57 @@ class SharedBridgeRuntimeService:
             )
         except Exception as exc:  # noqa: BLE001
             self._emit_system_log(
-                f"[共享桥接] 任务={old_task_id or '-'} 源文件索引失效，重新派发内网补采失败: {exc}"
+                f"[共享桥接] 任务={old_task_id or '-'} {retry_reason}，重新派发内网补采失败: {exc}"
             )
             return False
         new_task_id = str((new_task or {}).get("task_id", "") or "").strip()
         if not new_task_id:
-            self._emit_system_log(f"[共享桥接] 任务={old_task_id or '-'} 源文件索引失效，但新补采任务未返回 task_id")
+            self._emit_system_log(f"[共享桥接] 任务={old_task_id or '-'} {retry_reason}，但新补采任务未返回 task_id")
             return False
         self._job_service.bind_bridge_task(job_id, new_task_id)
         self._emit_system_log(
-            f"[共享桥接] 任务={old_task_id or '-'} 源文件索引失效，已重新派发内网补采 "
+            f"[共享桥接] 任务={old_task_id or '-'} {retry_reason}，已重新派发内网补采 "
             f"new_task_id={new_task_id}, feature={feature or '-'}"
         )
+        return True
+
+    def _retry_temporary_collection_failure(self, snapshot: Dict[str, Any], task: Dict[str, Any], status: str) -> bool:
+        if status not in {"failed", "partial_failed"}:
+            return False
+        feature = str(task.get("feature") or "")
+        request = task.get("request") if isinstance(task.get("request"), dict) else {}
+        if feature == "handover_cache_fill" and request.get("continuation_kind") != "handover":
+            return False
+        if feature not in {"handover_from_download", "handover_cache_fill", "branch_power_upload", "alarm_event_upload", "wet_bulb_collection"}:
+            return False
+        # Only retry a confirmed failure on the capture side, before any external write started.
+        stages = [row for row in task.get("stages", []) or [] if isinstance(row, dict)]
+        if (not any(row.get("role_target") == "internal" and row.get("status") in {"failed", "partial_failed"} for row in stages)
+                or any(row.get("role_target") == "external" and row.get("started_at") for row in stages)):
+            return False
+        error = str(task.get("error") or "")
+        if not is_temporary_acquisition_error(error):
+            return False
+        now = datetime.now()
+        created = self._parse_datetime_text(snapshot.get("created_at"))
+        if created is None or now >= created + timedelta(hours=2):
+            return False
+        if feature == "branch_power_upload" and snapshot.get("submitted_by") == "scheduler":
+            if self._branch_power_business_date_from_task(task) != (now.date() - timedelta(days=1)).isoformat():
+                return False
+        task_id = str(task.get("task_id") or "")
+        now_tick = time.monotonic()
+        # Measure backoff locally, not using the collector's potentially different clock.
+        observed = f"collection_backoff:{snapshot['job_id']}:{task_id}"
+        first_seen = self._waiting_job_cache_probe_log_markers.setdefault(observed, now_tick)
+        if now_tick - first_seen < 60:
+            return True
+        if feature == "branch_power_upload":
+            self._reissue_branch_power_waiting_job(job_id=snapshot["job_id"], task=task,
+                marker_prefix="branch_power_collection_retry", reason="动环暂不可用", preserve_download_scope=True)
+        else:
+            self._reissue_source_index_waiting_job_if_invalid_ready(job_id=snapshot["job_id"], task=task,
+                status=status, error_text=error, temporary_collection=True)
         return True
 
     def _retry_stale_branch_power_waiting_job(self, *, job_id: str, task: Dict[str, Any], status: str) -> bool:
@@ -9218,14 +9265,26 @@ class SharedBridgeRuntimeService:
                     self._reissue_unbound_waiting_job(snapshot)
                 continue
             day_metric_single = is_scheduled_day_metric_single(snapshot)
-            if day_metric_single:
+            if day_metric_single or snapshot.get("feature") in {"handover_from_download", "wet_bulb_collection_run",
+                                                                "alarm_event_upload", "branch_power_upload"}:
                 try:
                     task = self.get_task(bridge_task_id, require_http_result=True)
-                except Exception:  # The bridge has not confirmed the bound task is gone.
+                except Exception as exc:  # The bridge has not confirmed the bound task is gone.
+                    created = self._parse_datetime_text(snapshot.get("created_at"))
+                    if not day_metric_single and created is not None and datetime.now() >= created + timedelta(hours=2):
+                        self._job_service.fail_waiting_job(job_id, error_text=f"等待内网补采状态超时: {exc}",
+                                                           summary="等待内网补采同步失败")
                     continue
             else:
                 task = self.get_task(bridge_task_id)
             status = str((task or {}).get("status", "") or "").strip().lower()
+            if task and task.get("feature") == "wet_bulb_collection" and snapshot.get("submitted_by") == "scheduler":
+                request = task.get("request") if isinstance(task.get("request"), dict) else {}
+                bucket = self._parse_datetime_text(request.get("target_bucket_key"))
+                if bucket is not None and bucket < datetime.now().replace(minute=0, second=0, microsecond=0):
+                    self._job_service.cancel_job(job_id)
+                    self._emit_system_log(f"[共享桥接] 湿球温度旧小时补采已结束 job_id={job_id}")
+                    continue
             if handover_wait_payload and status not in {"success", "cancelled"}:
                 self._recover_scheduled_handover_pair(
                     snapshot, handover_wait_payload, task or {},
@@ -9296,6 +9355,8 @@ class SharedBridgeRuntimeService:
             if self._try_resume_branch_power_waiting_job_from_cache(job_id=job_id, task=task, status=status):
                 continue
             if self._retry_stale_branch_power_waiting_job(job_id=job_id, task=task, status=status):
+                continue
+            if self._retry_temporary_collection_failure(snapshot, task, status):
                 continue
             error_text_for_retry = str(task.get("error", "") or "").strip()
             if self._reissue_source_index_waiting_job_if_invalid_ready(
